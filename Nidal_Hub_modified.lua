@@ -6007,6 +6007,10 @@ RJR[L("设置")]:Button({
     end
 })
 
+-- Keep the Silent Aim, lock-hotkey and final settings UI in a separate
+-- function prototype. The main chunk already contains many feature locals;
+-- this avoids Luau's 200-local-register limit without changing feature logic.
+task.spawn(function()
 local c = Drawing.new("Circle")
 c.Visible = false
 c.Color = Color3.fromRGB(255, 0, 0)
@@ -7036,4 +7040,5 @@ end
 task.defer(function()
     SaveConfig(true)
     WindUI:Notify({ Title = L("保存配置"), Content = L("自动保存已开启"), Duration = 3 })
+end)
 end)
