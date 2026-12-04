@@ -971,37 +971,17 @@ local function GetActiveRaidIsland()
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
     if not locations then return nil, nil end
 
-    -- Select the raid island closest to the character, rather than always
-    -- picking the highest numbered island when several are streamed in.
-    local character = LocalPlayer.Character
-    local playerRoot = character and character:FindFirstChild("HumanoidRootPart")
-    local bestIndex, bestIsland, bestDistance = nil, nil, math.huge
-
-    for index = 1, 5 do
+    -- Raid islands are exposed progressively as each wave is cleared. The
+    -- highest numbered marker currently present is the newly unlocked island.
+    -- Do NOT choose by player distance: Auto Raid hovers over the previous
+    -- island, so distance-based detection can remain stuck there forever.
+    for index = 5, 1, -1 do
         local island = locations:FindFirstChild("Island " .. tostring(index))
         if island then
-            local islandCFrame
-            if island:IsA("BasePart") then
-                islandCFrame = island.CFrame
-            elseif island:IsA("Model") then
-                local ok, pivot = pcall(function() return island:GetPivot() end)
-                if ok then islandCFrame = pivot end
-            end
-            if not islandCFrame then
-                local part = island:FindFirstChildWhichIsA("BasePart", true)
-                islandCFrame = part and part.CFrame or nil
-            end
-
-            local distance = playerRoot and islandCFrame
-                and (playerRoot.Position - islandCFrame.Position).Magnitude
-                or (6 - index)
-            if distance < bestDistance then
-                bestIndex, bestIsland, bestDistance = index, island, distance
-            end
+            return index, island
         end
     end
-
-    return bestIndex, bestIsland
+    return nil, nil
 end
 
 local function RaidAttackEnabled()
@@ -2167,6 +2147,91 @@ local raidFlightPosition = nil
 local raidFlightOrientation = nil
 local raidNoticeAt = {}
 
+-- Auto Raid noclip is scoped to the raid toggles and restores each part's
+-- previous CanCollide value. It is intentionally separate from the user's
+-- manual Noclip toggle so the two modes can coexist safely.
+local RaidNoclip = {
+    conn = nil,
+    descConn = nil,
+    char = nil,
+    saved = setmetatable({}, { __mode = "k" })
+}
+
+local function RaidNoclipApply(part)
+    if not (part and part:IsA("BasePart")) then return end
+    if RaidNoclip.saved[part] == nil then
+        RaidNoclip.saved[part] = part.CanCollide
+    end
+    if part.CanCollide then
+        part.CanCollide = false
+    end
+end
+
+local function RaidNoclipBind(char)
+    if RaidNoclip.descConn then
+        RaidNoclip.descConn:Disconnect()
+        RaidNoclip.descConn = nil
+    end
+    -- Restore the old character before rebinding after a respawn.
+    for part, previous in pairs(RaidNoclip.saved) do
+        pcall(function()
+            if part.Parent then part.CanCollide = previous end
+        end)
+    end
+    RaidNoclip.saved = setmetatable({}, { __mode = "k" })
+    RaidNoclip.char = char
+    if not char then return end
+
+    for _, descendant in ipairs(char:GetDescendants()) do
+        RaidNoclipApply(descendant)
+    end
+    RaidNoclip.descConn = char.DescendantAdded:Connect(RaidNoclipApply)
+end
+
+local function StartRaidNoclip()
+    if RaidNoclip.conn then return end
+    RaidNoclipBind(LocalPlayer.Character)
+    RaidNoclip.conn = RunService.Stepped:Connect(function()
+        local char = LocalPlayer.Character
+        if char ~= RaidNoclip.char then
+            RaidNoclipBind(char)
+            return
+        end
+        if not char then return end
+        for part in pairs(RaidNoclip.saved) do
+            if part.Parent and part.CanCollide then
+                part.CanCollide = false
+            end
+        end
+    end)
+end
+
+local function StopRaidNoclip()
+    if RaidNoclip.conn then
+        RaidNoclip.conn:Disconnect()
+        RaidNoclip.conn = nil
+    end
+    if RaidNoclip.descConn then
+        RaidNoclip.descConn:Disconnect()
+        RaidNoclip.descConn = nil
+    end
+    for part, previous in pairs(RaidNoclip.saved) do
+        pcall(function()
+            if part.Parent then part.CanCollide = previous end
+        end)
+    end
+    RaidNoclip.saved = setmetatable({}, { __mode = "k" })
+    RaidNoclip.char = nil
+end
+
+local function UpdateRaidNoclip()
+    if _G.RaidAutoComplete == true or _G.RaidInstantKill45 == true then
+        StartRaidNoclip()
+    else
+        StopRaidNoclip()
+    end
+end
+
 local function RaidNotifyLimited(key, message, interval)
     interval = interval or 8
     local now = os.clock()
@@ -2207,7 +2272,7 @@ local function EnsureRaidFlight(root)
         alignPosition.Position = root.Position
         alignPosition.MaxForce = 1000000000
         -- Faster travel between raid islands; MaxVelocity is the movement cap.
-        alignPosition.MaxVelocity = 180
+        alignPosition.MaxVelocity = 190
         alignPosition.Responsiveness = 100
         alignPosition.ApplyAtCenterOfMass = true
         alignPosition.RigidityEnabled = false
@@ -2322,6 +2387,7 @@ local function StartRaidFarmLoop()
 
     raidFarmThread = task.spawn(function()
         local lastTargetName = nil
+        local lastIslandIndex = nil
         local raidProgressIndex = 0
 
         while _G.RaidAutoComplete or _G.RaidInstantKill45 do
@@ -2329,7 +2395,12 @@ local function StartRaidFarmLoop()
                 local char = LocalPlayer.Character
                 local root = char and char:FindFirstChild("HumanoidRootPart")
                 local humanoid = char and char:FindFirstChildOfClass("Humanoid")
-                local islandIndex, island = GetActiveRaidIsland()
+                local detectedIndex, detectedIsland = GetActiveRaidIsland()
+                if detectedIndex then
+                    raidProgressIndex = math.max(raidProgressIndex, detectedIndex)
+                end
+                local islandIndex = detectedIndex or (raidProgressIndex > 0 and raidProgressIndex or nil)
+                local island = detectedIsland
                 local shouldMove = _G.RaidAutoComplete == true
                     or (_G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5))
 
@@ -2350,6 +2421,7 @@ local function StartRaidFarmLoop()
                 if not IsRaidCurrentlyActive() then
                     ClearRaidFlight()
                     lastTargetName = nil
+                    lastIslandIndex = nil
                     raidProgressIndex = 0
                     RaidNotifyLimited("waiting-raid", "Auto Raid est activé, mais aucun raid n'est détecté. Entre dans la salle et démarre le raid ; en Second Sea, la porte du Laboratory doit être ouverte.", 12)
                     task.wait(0.4)
@@ -2362,12 +2434,14 @@ local function StartRaidFarmLoop()
                     return
                 end
 
+                if islandIndex and islandIndex ~= lastIslandIndex then
+                    lastIslandIndex = islandIndex
+                    RaidNotifyLimited("active-island-" .. tostring(islandIndex), "Île active détectée : " .. tostring(islandIndex) .. "/5. Recherche des ennemis...", 1)
+                end
+
                 local target = GetNearestRaidEnemy(root)
                 if target then
-                    local targetIslandIndex = GetRaidIslandIndexAtPosition(target.Root.Position) or islandIndex
-                    if targetIslandIndex then
-                        raidProgressIndex = math.max(raidProgressIndex, targetIslandIndex)
-                    end
+                    local targetIslandIndex = GetRaidIslandIndexAtPosition(target.Root.Position)
 
                     local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
                     if not tool then
@@ -2380,44 +2454,36 @@ local function StartRaidFarmLoop()
                             .. (targetIslandIndex and (" | Île " .. tostring(targetIslandIndex)) or ""), 4)
                     end
 
-                    -- Hover above the closest remaining NPC. Once an island is empty,
-                    -- the next island's newly spawned NPCs become the next targets.
+                    -- Track the nearest living NPC; after it dies, the next loop
+                    -- reacquires the next living NPC automatically.
                     positionMover.Position = target.Root.Position + Vector3.new(0, 24, 0)
                     orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
                     task.wait(0.06)
                 else
                     lastTargetName = nil
 
-                    -- Raids advance in order from Island 1 through Island 5. The
-                    -- next island may exist before its NPCs spawn, so move there
-                    -- and keep scanning instead of hovering over the cleared island.
-                    local nextIndex
-                    if raidProgressIndex <= 0 then
-                        -- At raid start use the island nearest the initial spawn.
-                        nextIndex = islandIndex or 1
-                    else
-                        -- After an island has had targets, advance strictly to its successor.
-                        nextIndex = raidProgressIndex + 1
-                    end
-
-                    local nextIsland = GetRaidIslandByIndex(nextIndex)
-                    local nextIslandCFrame = GetRaidIslandCFrame(nextIsland)
-                    if nextIslandCFrame then
-                        positionMover.Position = nextIslandCFrame.Position + Vector3.new(0, 50, 0)
-                        orientationMover.CFrame = CFrame.lookAt(root.Position, nextIslandCFrame.Position)
-                        RaidNotifyLimited("moving-next-island", "Île précédente terminée ou sans ennemis. Déplacement vers l'île " .. tostring(nextIndex) .. ".", 5)
-                    elseif nextIndex <= 5 then
-                        -- The next island may not have streamed in yet. Do not
-                        -- fall back to the previous island's center.
+                    -- The game reveals the next island marker only after the
+                    -- current wave has been cleared. Wait over the CURRENT
+                    -- highest marker; never guess Island N+1, because it may not
+                    -- exist yet and guessing caused the previous stuck behavior.
+                    if islandIndex and island then
+                        local currentIslandCFrame = GetRaidIslandCFrame(island)
+                        if currentIslandCFrame then
+                            positionMover.Position = currentIslandCFrame.Position + Vector3.new(0, 50, 0)
+                            orientationMover.CFrame = CFrame.lookAt(root.Position, currentIslandCFrame.Position)
+                            RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
+                        else
+                            positionMover.Position = root.Position + Vector3.new(0, 8, 0)
+                            RaidNotifyLimited("island-position-missing", "Marqueur de l'île " .. tostring(islandIndex) .. " détecté, mais son point de déplacement est introuvable.", 8)
+                        end
+                    elseif raidProgressIndex > 0 and raidProgressIndex < 5 then
                         positionMover.Position = root.Position + Vector3.new(0, 8, 0)
-                        RaidNotifyLimited("waiting-next-island", "En attente du chargement de l'île " .. tostring(nextIndex) .. "...", 8)
+                        RaidNotifyLimited("waiting-island-marker", "En attente du marqueur de l'île suivante après l'île " .. tostring(raidProgressIndex) .. "...", 8)
                     else
-                        -- Island 5 is clear; wait for the game's completion/teleport
-                        -- transition, then the raid-active state resets the tracker.
                         positionMover.Position = root.Position + Vector3.new(0, 8, 0)
-                        RaidNotifyLimited("raid-final-clear", "Aucun ennemi détecté sur l'île 5. En attente de la fin du raid.", 8)
+                        RaidNotifyLimited("waiting-first-island", "En attente du chargement du premier marqueur d'île du raid...", 8)
                     end
-                    task.wait(0.25)
+                    task.wait(0.3)
                 end
             end)
 
@@ -2594,10 +2660,11 @@ CreateToggleWithHotkey(RJR["Raid"], {
     Value = ConfigGet("RaidAutoComplete"),
     Callback = function(v)
         _G.RaidAutoComplete = v
+        UpdateRaidNoclip()
         if v then
             StartRaidFarmLoop()
             StartAutoRaidLaunchLoop()
-            RaidNotifyLimited("auto-complete-enabled", "Auto Complete activé. Le personnage attendra la détection du raid, puis suivra les NPC. Équipe une arme et désactive Fly normal.", 2)
+            RaidNotifyLimited("auto-complete-enabled", "Auto Complete activé. Le personnage suivra les ennemis et le noclip sera actif pendant l'Auto Raid. Équipe une arme et désactive Fly normal.", 2)
         end
         SaveConfiguration()
     end
@@ -2607,6 +2674,7 @@ CreateToggleWithHotkey(RJR["Raid"], {
     Value = ConfigGet("RaidInstantKill45"),
     Callback = function(v)
         _G.RaidInstantKill45 = v
+        UpdateRaidNoclip()
         if v then StartRaidFarmLoop() end
         SaveConfiguration()
     end
@@ -2639,6 +2707,7 @@ CreateToggleWithHotkey(RJR["Raid"], {
 }, "RaidAutoAwaken")
 
 -- Reprendre automatiquement le farm si les options étaient activées dans la config.
+UpdateRaidNoclip()
 if _G.RaidAutoComplete or _G.RaidInstantKill45 then
     StartRaidFarmLoop()
 end
