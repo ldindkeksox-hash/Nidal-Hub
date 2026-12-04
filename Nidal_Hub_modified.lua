@@ -2555,12 +2555,15 @@ local BONE_BRING_RANGE = 360
 local BONE_BRING_MAX = 8
 local BONE_BRING_PER_SCAN = 4
 
-local function BoneGatherPosition(rootPosition, slot)
-    local ring = math.floor((slot - 1) / 12)
-    local index = (slot - 1) % 12
-    local angle = (index / 12) * math.pi * 2
-    local radius = 4 + ring * 2.5
-    return rootPosition + Vector3.new(math.cos(angle) * radius, -2.5, math.sin(angle) * radius)
+local function BoneGatherPosition(groundCenter, slot)
+    -- Bone farming keeps the player about 18 studs above BoneFarmAnchor.
+    -- NPCs must be gathered around the anchor's ground-level Y, not around
+    -- the player's airborne HumanoidRootPart (which stacked them on the player).
+    local ring = math.floor((slot - 1) / 8)
+    local index = (slot - 1) % 8
+    local angle = (index / 8) * math.pi * 2
+    local radius = 9 + ring * 3
+    return groundCenter + Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
 end
 
 local function BoneBringCleanup(model, job)
@@ -2606,6 +2609,32 @@ local function BoneBringScan()
     end
     if not activeZone then return end
 
+    -- Resolve a ground-level center for this zone. Auto Bone records the initial
+    -- NPC root position before flying upward; when Bring NPC is used alone,
+    -- anchor to the nearest NPC root instead of the player's possibly airborne root.
+    local gatherCenter = nil
+    if BoneFarmAnchor and BoneFarmAnchorRoot == playerRoot then
+        gatherCenter = BoneFarmAnchor
+    else
+        local nearestInZone, nearestDistance = nil, math.huge
+        for _, enemy in ipairs(GetHauntedCastleEnemies()) do
+            if GetBoneZoneKey(enemy.Model.Name) == activeZone then
+                local distance = (enemy.Root.Position - playerRoot.Position).Magnitude
+                if distance < nearestDistance then
+                    nearestInZone = enemy
+                    nearestDistance = distance
+                end
+            end
+        end
+        if nearestInZone then
+            gatherCenter = nearestInZone.Root.Position
+        end
+    end
+    if not gatherCenter then
+        -- Last-resort ground estimate for the normal grounded character case.
+        gatherCenter = playerRoot.Position - Vector3.new(0, 18, 0)
+    end
+
     local simSetter = sethiddenproperty
     if typeof(simSetter) == "function" then
         local simOK = pcall(function()
@@ -2629,7 +2658,7 @@ local function BoneBringScan()
         else
             active = active + 1
             local slot = job.Slot or active
-            local destination = BoneGatherPosition(playerRoot.Position, slot)
+            local destination = BoneGatherPosition(gatherCenter, slot)
             if job.PositionMover and job.PositionMover.Parent then
                 job.PositionMover.Position = destination
             end
@@ -2674,7 +2703,7 @@ local function BoneBringScan()
             align.Name = "NidalBoneBringAlignPosition"
             align.Mode = Enum.PositionAlignmentMode.OneAttachment
             align.Attachment0 = att
-            align.Position = BoneGatherPosition(playerRoot.Position, job.Slot)
+            align.Position = BoneGatherPosition(gatherCenter, job.Slot)
             align.MaxForce = 1000000000
             align.MaxVelocity = 150
             align.Responsiveness = 90
@@ -3139,7 +3168,7 @@ CreateToggleWithHotkey(RJR["Bone"], {
 }, "AutoBone")
 CreateToggleWithHotkey(RJR["Bone"], {
     Title = "Bring NPC",
-    Description = "Rassemble les ennemis du Château hanté autour de toi pour les toucher ensemble.",
+    Description = "Rassemble les ennemis de la zone active sur un anneau au sol, à distance de ton personnage.",
     Value = ConfigGet("BoneBringNPCs"),
     Callback = function(v)
         _G.BoneBringNPCs = v
@@ -3150,17 +3179,23 @@ CreateToggleWithHotkey(RJR["Bone"], {
     end
 }, "BoneBringNPCs")
 
--- Auto Random Bone: spend 50 Bones at the Death King for one Random Surprise.
--- The server limits this to 10 purchases per 2 hours. We verify the replicated
--- Bones value after each request and back off if the server rejects the roll.
+-- Auto Random Bone: invoke the game's documented Bones purchase command.
+-- The server owns the 50-Bone cost and the limit (10 per 2 hours); we only
+-- issue one request at a time and verify the replicated player counter.
 do
     local autoRandomBoneThread = nil
 
     local function FindPlayerBonesValue()
         local data = LocalPlayer:FindFirstChild("Data")
         if not data then return nil end
-        local value = data:FindFirstChild("Bones", true)
-        if value and value:IsA("ValueBase") then return value end
+
+        -- Prefer the direct currency value; a recursive fallback supports
+        -- slightly different Data layouts without accidentally selecting UI values.
+        local value = data:FindFirstChild("Bones")
+        if not value then value = data:FindFirstChild("Bones", true) end
+        if value and value:IsA("ValueBase") and tonumber(value.Value) ~= nil then
+            return value
+        end
         return nil
     end
 
@@ -3172,61 +3207,52 @@ do
 
         autoRandomBoneThread = task.spawn(function()
             local nextAttemptAt = 0
-            local confirmedPurchaseTimes = {}
             while _G.AutoRandomBone do
-                if not World3 then
-                    RaidNotifyLimited("auto-random-bone-third-sea", "Auto Random Bone fonctionne dans la Third Sea, au Château hanté.", 15)
+                local bonesValue = FindPlayerBonesValue()
+                if not bonesValue then
+                    RaidNotifyLimited("auto-random-bone-no-data", "Auto Random Bone : compteur Data.Bones introuvable. Vérifie que le compteur Bones est chargé.", 15)
                     task.wait(5)
+                elseif (tonumber(bonesValue.Value) or 0) < 50 then
+                    RaidNotifyLimited("auto-random-bone-low", "Auto Random Bone : il faut au moins 50 Bones pour un Random Surprise.", 15)
+                    task.wait(8)
+                elseif os.clock() < nextAttemptAt then
+                    task.wait(0.5)
                 else
-                    local bonesValue = FindPlayerBonesValue()
-                    if not bonesValue then
-                        RaidNotifyLimited("auto-random-bone-no-data", "Impossible de lire la quantité de Bones dans Data. Auto Random Bone attend.", 15)
-                        task.wait(5)
-                    elseif bonesValue.Value < 50 then
-                        RaidNotifyLimited("auto-random-bone-low", "Auto Random Bone : il faut au moins 50 Bones pour un Random Surprise.", 15)
-                        task.wait(8)
+                    local commF = GetCommF()
+                    if not (commF and commF:IsA("RemoteFunction")) then
+                        RaidNotifyLimited("auto-random-bone-remote", "Auto Random Bone : ReplicatedStorage.Remotes.CommF_ indisponible.", 15)
+                        nextAttemptAt = os.clock() + 8
+                        task.wait(2)
                     else
-                        local now = os.clock()
-                        while #confirmedPurchaseTimes > 0 and now - confirmedPurchaseTimes[1] >= 7200 do
-                            table.remove(confirmedPurchaseTimes, 1)
-                        end
-                        if #confirmedPurchaseTimes >= 10 then
-                            local waitLeft = math.max(1, 7200 - (now - confirmedPurchaseTimes[1]))
-                            RaidNotifyLimited("auto-random-bone-limit", "Limite de 10 Random Surprises atteinte. Attente du renouvellement de la limite serveur.", 30)
-                            nextAttemptAt = now + math.min(waitLeft, 30)
-                            task.wait(1)
-                        elseif now < nextAttemptAt then
-                            task.wait(1)
-                        else
-                            local commF = GetCommF()
-                            if not (commF and commF:IsA("RemoteFunction")) then
-                                RaidNotifyLimited("auto-random-bone-remote", "Auto Random Bone : RemoteFunction CommF_ indisponible.", 15)
-                                nextAttemptAt = now + 10
-                                task.wait(2)
-                            else
-                                local before = bonesValue.Value
-                                local ok, result = pcall(function()
-                                    return commF:InvokeServer("Bones", "Buy", 1, 1)
-                                end)
-                                local after = before
-                                local checkUntil = os.clock() + 4
-                                repeat
-                                    task.wait(0.25)
-                                    local refreshedValue = FindPlayerBonesValue()
-                                    if refreshedValue then after = refreshedValue.Value end
-                                    if (before - after) >= 50 then break end
-                                until os.clock() >= checkUntil or not _G.AutoRandomBone
+                        local before = tonumber(bonesValue.Value) or 0
+                        -- This is the Death King Random Surprise command used by
+                        -- established Blox Fruits scripts: one roll, costing 50 Bones.
+                        local ok, result = pcall(function()
+                            return commF:InvokeServer("Bones", "Buy", 1, 1)
+                        end)
 
-                                if ok and (before - after) >= 50 then
-                                    confirmedPurchaseTimes[#confirmedPurchaseTimes + 1] = os.clock()
-                                    RaidNotifyLimited("auto-random-bone-bought", "Random Surprise acheté : 50 Bones utilisés.", 2)
-                                    nextAttemptAt = os.clock() + 4
-                                else
-                                    local detail = not ok and tostring(result) or "aucune dépense de 50 Bones confirmée"
-                                    RaidNotifyLimited("auto-random-bone-rejected", "Aucun achat confirmé (limite Death King, proximité ou réponse serveur). Nouvelle tentative dans 5 minutes. " .. detail, 30)
-                                    nextAttemptAt = os.clock() + 300
-                                end
+                        local after = before
+                        local checkUntil = os.clock() + 8
+                        repeat
+                            task.wait(0.25)
+                            local refreshedValue = FindPlayerBonesValue()
+                            if refreshedValue then after = tonumber(refreshedValue.Value) or after end
+                            if before - after >= 50 then break end
+                        until os.clock() >= checkUntil or not _G.AutoRandomBone
+
+                        if before - after >= 50 then
+                            RaidNotifyLimited("auto-random-bone-bought", "Random Surprise confirmé : 50 Bones dépensés.", 3)
+                            nextAttemptAt = os.clock() + 5
+                        else
+                            local response = "aucune baisse de 50 Bones détectée"
+                            if not ok then
+                                response = "erreur CommF_ : " .. tostring(result)
+                            elseif result ~= nil then
+                                response = "réponse serveur : " .. tostring(result)
                             end
+                            RaidNotifyLimited("auto-random-bone-rejected", "Random Surprise non confirmé. Le serveur a peut-être refusé (limite 10/2 h ou interaction indisponible). " .. response, 20)
+                            -- Back off briefly; the server enforces the real limit.
+                            nextAttemptAt = os.clock() + 30
                         end
                     end
                 end
@@ -3237,7 +3263,7 @@ do
 
     CreateToggleWithHotkey(RJR["Bone"], {
         Title = "Auto Random Bone",
-        Description = "Achète un Random Surprise au Death King pour 50 Bones (maximum serveur : 10 achats toutes les 2 heures).",
+        Description = "Achète un Random Surprise avec 50 Bones. Le serveur limite les achats à 10 toutes les 2 heures.",
         Value = ConfigGet("AutoRandomBone"),
         Callback = function(v)
             _G.AutoRandomBone = v
@@ -4950,11 +4976,11 @@ local StartBringMobs, StopBringMobs
 
 do
 -- 聚怪 (移植自 main.lua): 每只怪挂一个 BodyPosition 拉过来, 不再每帧硬改 CFrame
-local BRING_RANGE = 400          -- 以自己为中心, 多远内的怪会被拉
-local BRING_FEET_OFFSET = 20     -- 拉到 HRP 下方多少格 (自己脚下)
-local BRING_MAX_ACTIVE = 8       -- 同时最多拉几只
-local BRING_NEW_PER_SCAN = 4     -- 每次扫描最多新加几只
+local BRING_RANGE = 400
+local BRING_MAX_ACTIVE = 8
+local BRING_NEW_PER_SCAN = 4
 local BRING_SCAN_INTERVAL = 0.25
+local BRING_RING_RADIUS = 10
 
 local BringJobs = {}
 local bringRunning = false
@@ -4966,12 +4992,41 @@ local function IsNoBringMob(model)
     return name == "Tyrant of the Skies" or name:find("Snowman", 1, true) ~= nil
 end
 
-local function GetFeetPosition()
+-- Find the actual floor beneath the player, including while the player is
+-- flying. NPCs are placed on a horizontal ring at floor height, not at HRP Y.
+local function GetBringGroundCenter()
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not hrp or not hum or hum.Health <= 0 then return nil end
-    return hrp.Position - Vector3.new(0, BRING_FEET_OFFSET, 0)
+
+    local excluded = { char }
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if enemies then excluded[#excluded + 1] = enemies end
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local worldEnemies = worldOrigin and worldOrigin:FindFirstChild("Enemies")
+    if worldEnemies then excluded[#excluded + 1] = worldEnemies end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = excluded
+    params.IgnoreWater = true
+
+    local origin = hrp.Position + Vector3.new(0, 8, 0)
+    local hit = Workspace:Raycast(origin, Vector3.new(0, -250, 0), params)
+    if hit then
+        -- HumanoidRootPart is normally roughly 3 studs above the floor.
+        return hit.Position + Vector3.new(0, 3, 0)
+    end
+
+    -- If no floor is found, use a small offset rather than 20 studs below HRP.
+    return hrp.Position - Vector3.new(0, math.min(hrp.Size.Y * 0.5 + 1, 3), 0)
+end
+
+local function GetBringPosition(center, slot)
+    local index = (math.max(1, tonumber(slot) or 1) - 1) % BRING_MAX_ACTIVE
+    local angle = (index / BRING_MAX_ACTIVE) * math.pi * 2
+    return center + Vector3.new(math.cos(angle) * BRING_RING_RADIUS, 0, math.sin(angle) * BRING_RING_RADIUS)
 end
 
 local function ClearBringJobs()
@@ -4981,12 +5036,12 @@ local function ClearBringJobs()
     end
 end
 
-local function BringStart(mob)
+local function BringStart(mob, slot)
     if BringJobs[mob] or IsNoBringMob(mob) then return end
     local root = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
     local hum = mob:FindFirstChildOfClass("Humanoid")
     if not root or not hum then return end
-    local job = { Done = false, ExpireAt = tick() + 60 }
+    local job = { Done = false, Slot = slot or 1, ExpireAt = tick() + 60 }
     BringJobs[mob] = job
     task.spawn(function()
         local bodyPos = root:FindFirstChild("BringBodyPos")
@@ -5004,17 +5059,15 @@ local function BringStart(mob)
         local failCount = 0
         while _G.BringMobs and not job.Done and mob.Parent and root.Parent and hum.Health > 0
             and tick() < job.ExpireAt do
-            local feet = GetFeetPosition()
-            if feet and (root.Position - feet).Magnitude <= BRING_RANGE + 100 then
+            local groundCenter = GetBringGroundCenter()
+            local feet = groundCenter and GetBringPosition(groundCenter, job.Slot)
+            if feet and (root.Position - groundCenter).Magnitude <= BRING_RANGE + 100 then
                 for _, part in ipairs(mob:GetChildren()) do
                     if part:IsA("BasePart") then part.CanCollide = false end
                 end
                 root.AssemblyLinearVelocity = Vector3.zero
                 root.AssemblyAngularVelocity = Vector3.zero
                 bodyPos.Position = feet
-                if (root.Position - feet).Magnitude > 1 then
-                    root.CFrame = CFrame.new(feet)
-                end
                 failCount = 0
             else
                 failCount = failCount + 1
@@ -5034,8 +5087,8 @@ local function BringStart(mob)
 end
 
 local function BringScan()
-    local feet = GetFeetPosition()
-    if not feet then return end
+    local groundCenter = GetBringGroundCenter()
+    if not groundCenter then return end
 
     local now = tick()
     if now - simAt > 3 then
@@ -5070,7 +5123,7 @@ local function BringScan()
             local hum = v:FindFirstChildOfClass("Humanoid")
             local root = v:FindFirstChild("HumanoidRootPart") or v.PrimaryPart
             if hum and hum.Health > 0 and root then
-                local d = (root.Position - feet).Magnitude
+                local d = (root.Position - groundCenter).Magnitude
                 if d <= BRING_RANGE then
                     candidates[#candidates + 1] = { mob = v, d = d }
                 end
@@ -5080,7 +5133,7 @@ local function BringScan()
     table.sort(candidates, function(a, b) return a.d < b.d end)
     local limit = math.min(BRING_NEW_PER_SCAN, BRING_MAX_ACTIVE - active)
     for i = 1, math.min(limit, #candidates) do
-        BringStart(candidates[i].mob)
+        BringStart(candidates[i].mob, active + i)
     end
 end
 
