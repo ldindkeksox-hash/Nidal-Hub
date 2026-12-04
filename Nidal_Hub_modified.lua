@@ -41,6 +41,8 @@ local Defaults = {
     RaidInstantKill45       = false,
     RaidAutoUnstoreBelow1m  = false,
     RaidAutoAwaken          = false,
+    AutoBone                = false,
+    BoneBringNPCs            = false,
     AutoSoru                = false,
 
     translateSpeed          = 50,
@@ -795,6 +797,7 @@ local RJR = {
     [L("主要功能")] = Window:Tab({ Title = L("主要功能"), Icon = "zap" }),
     [L("杀戮光环")] = Window:Tab({ Title = L("杀戮光环"), Icon = "flame" }),
     ["Raid"] = Window:Tab({ Title = "Raid", Icon = "swords" }),
+    ["Bone"] = Window:Tab({ Title = "Bone", Icon = "skull" }),
     ["ESP"]     = Window:Tab({ Title = "ESP", Icon = "eye" }),
     [L("绘制")]     = Window:Tab({ Title = L("FOV"), Icon = "target" }),
     [L("传送")]     = Window:Tab({ Title = L("传送"), Icon = "map-pin" }),
@@ -1008,27 +1011,65 @@ task.spawn(function()
     end
 end)
 
+-- Haunted Castle targets for Bone farming. The in-game enemy spelling is "Posessed Mummy".
+-- Ghosts are included because the Gravestone can spawn hostile Ghost enemies there.
+local HauntedCastleEnemyNames = {
+    ["Reborn Skeleton"] = true,
+    ["Living Zombie"] = true,
+    ["Demonic Soul"] = true,
+    ["Posessed Mummy"] = true,
+    ["Posessed Mummies"] = true,
+    ["Possessed Mummy"] = true,
+    ["Possessed Mummies"] = true,
+    ["Ghost"] = true,
+}
+
+local function IsHauntedCastleEnemy(modelOrName)
+    local name = typeof(modelOrName) == "Instance" and modelOrName.Name or tostring(modelOrName or "")
+    if HauntedCastleEnemyNames[name] then return true end
+    local lower = string.lower(name)
+    return lower:find("reborn skeleton", 1, true) ~= nil
+        or lower:find("living zombie", 1, true) ~= nil
+        or lower:find("demonic soul", 1, true) ~= nil
+        or lower:find("posessed mummy", 1, true) ~= nil
+        or lower:find("possessed mummy", 1, true) ~= nil
+end
+
 local function GetTargets()
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not root then return {} end
     local targets = {}
     local myPos = root.Position
-    local function collect(container, include)
+    local seenTargets = {}
+    local function collect(container, include, boneOnly)
         if not container or not include then return end
-        for _, model in ipairs(container:GetChildren()) do
-            if model == char then continue end
-            local tRoot = model:FindFirstChild("HumanoidRootPart")
-            local tHum = model:FindFirstChildOfClass("Humanoid")
+        local candidates = {}
+        for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("Model") then candidates[#candidates + 1] = child end
+        end
+        for _, descendant in ipairs(container:GetDescendants()) do
+            if descendant:IsA("Model") then candidates[#candidates + 1] = descendant end
+        end
+        for _, model in ipairs(candidates) do
+            if seenTargets[model] or model == char then continue end
+            seenTargets[model] = true
+            if boneOnly and not IsHauntedCastleEnemy(model) then continue end
+            local tRoot = model:FindFirstChild("HumanoidRootPart", true) or model.PrimaryPart
+            local tHum = model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true)
             if tRoot and tHum and tHum.Health > 0 then
                 if (tRoot.Position - myPos).Magnitude < M1_RANGE then
-                    table.insert(targets, { Model = model, Root = tRoot, Head = model:FindFirstChild("Head") or tRoot })
+                    table.insert(targets, { Model = model, Root = tRoot, Head = model:FindFirstChild("Head", true) or tRoot })
                 end
             end
         end
     end
-    collect(workspace:FindFirstChild("Enemies"), _G.FastAttackMobs or RaidAttackEnabled())
-    collect(workspace:FindFirstChild("Characters"), _G.FastAttackPlayers)
+    local boneOnly = _G.AutoBone == true and not (_G.FastAttackMobs == true or RaidAttackEnabled())
+    local enemiesFolder = Workspace:FindFirstChild("Enemies")
+    collect(enemiesFolder, _G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone, boneOnly)
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    collect(worldOrigin and worldOrigin:FindFirstChild("Enemies"), _G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone, boneOnly)
+    collect(Workspace:FindFirstChild("Characters"), _G.FastAttackPlayers)
     return targets
 end
 local function PerformAttack(useEncryptedChannel)
@@ -1058,7 +1099,7 @@ local function PerformAttack(useEncryptedChannel)
 end
 task.spawn(function()
     while true do
-        if not (_G.FastAttackMobs or _G.FastAttackPlayers or RaidAttackEnabled()) then
+        if not (_G.FastAttackMobs or _G.FastAttackPlayers or RaidAttackEnabled() or _G.AutoBone) then
             task.wait(0.3)
             continue
         end
@@ -2147,81 +2188,138 @@ local raidFlightPosition = nil
 local raidFlightOrientation = nil
 local raidNoticeAt = {}
 
--- Auto Raid noclip is scoped to the raid toggles and restores each part's
--- previous CanCollide value. It is intentionally separate from the user's
--- manual Noclip toggle so the two modes can coexist safely.
-local RaidNoclip = {
-    conn = nil,
-    descConn = nil,
-    char = nil,
-    saved = setmetatable({}, { __mode = "k" })
+-- Shared character noclip manager. Raid and the manual Noclip toggle must
+-- not independently restore CanCollide, otherwise one can undo the other.
+local CharacterNoclipManager = {
+    owners = {},
+    saved = setmetatable({}, { __mode = "k" }),
+    character = nil,
+    descendantConn = nil,
+    characterConn = nil,
+    simulationConn = nil,
 }
 
-local function RaidNoclipApply(part)
+local function CharacterNoclipIsActive()
+    return next(CharacterNoclipManager.owners) ~= nil
+end
+
+local function CharacterNoclipApply(part)
     if not (part and part:IsA("BasePart")) then return end
-    if RaidNoclip.saved[part] == nil then
-        RaidNoclip.saved[part] = part.CanCollide
+    if CharacterNoclipManager.saved[part] == nil then
+        CharacterNoclipManager.saved[part] = part.CanCollide
     end
     if part.CanCollide then
-        part.CanCollide = false
+        pcall(function() part.CanCollide = false end)
     end
 end
 
-local function RaidNoclipBind(char)
-    if RaidNoclip.descConn then
-        RaidNoclip.descConn:Disconnect()
-        RaidNoclip.descConn = nil
-    end
-    -- Restore the old character before rebinding after a respawn.
-    for part, previous in pairs(RaidNoclip.saved) do
+local function CharacterNoclipRestore()
+    for part, previous in pairs(CharacterNoclipManager.saved) do
         pcall(function()
             if part.Parent then part.CanCollide = previous end
         end)
     end
-    RaidNoclip.saved = setmetatable({}, { __mode = "k" })
-    RaidNoclip.char = char
+    CharacterNoclipManager.saved = setmetatable({}, { __mode = "k" })
+end
+
+local function CharacterNoclipBind(char)
+    if CharacterNoclipManager.descendantConn then
+        CharacterNoclipManager.descendantConn:Disconnect()
+        CharacterNoclipManager.descendantConn = nil
+    end
+
+    -- Restore the previous avatar before binding a respawned character.
+    CharacterNoclipRestore()
+    CharacterNoclipManager.character = char
     if not char then return end
 
     for _, descendant in ipairs(char:GetDescendants()) do
-        RaidNoclipApply(descendant)
+        CharacterNoclipApply(descendant)
     end
-    RaidNoclip.descConn = char.DescendantAdded:Connect(RaidNoclipApply)
+    CharacterNoclipManager.descendantConn = char.DescendantAdded:Connect(CharacterNoclipApply)
 end
 
-local function StartRaidNoclip()
-    if RaidNoclip.conn then return end
-    RaidNoclipBind(LocalPlayer.Character)
-    RaidNoclip.conn = RunService.Stepped:Connect(function()
-        local char = LocalPlayer.Character
-        if char ~= RaidNoclip.char then
-            RaidNoclipBind(char)
-            return
+local function CharacterNoclipEnforce()
+    if not CharacterNoclipIsActive() then return end
+    local char = LocalPlayer.Character
+    if char ~= CharacterNoclipManager.character then
+        CharacterNoclipBind(char)
+    end
+    if not char then return end
+
+    -- Re-apply immediately before every physics step. PreSimulation is the
+    -- current Roblox event for physics-affecting changes; Stepped is fallback.
+    for part in pairs(CharacterNoclipManager.saved) do
+        if part.Parent and part.CanCollide then
+            pcall(function() part.CanCollide = false end)
         end
-        if not char then return end
-        for part in pairs(RaidNoclip.saved) do
-            if part.Parent and part.CanCollide then
-                part.CanCollide = false
-            end
+    end
+end
+
+local function CharacterNoclipStartMonitor()
+    if CharacterNoclipManager.simulationConn then return end
+    CharacterNoclipBind(LocalPlayer.Character)
+    local ok, connection = pcall(function()
+        if RunService.PreSimulation then
+            return RunService.PreSimulation:Connect(CharacterNoclipEnforce)
+        end
+        return RunService.Stepped:Connect(CharacterNoclipEnforce)
+    end)
+    if ok then
+        CharacterNoclipManager.simulationConn = connection
+    else
+        warn("[Nidal Hub] Could not start character noclip monitor: " .. tostring(connection))
+    end
+
+    CharacterNoclipManager.characterConn = LocalPlayer.CharacterAdded:Connect(function(char)
+        if CharacterNoclipIsActive() then
+            CharacterNoclipBind(char)
         end
     end)
 end
 
+local function CharacterNoclipStopMonitor()
+    if CharacterNoclipManager.simulationConn then
+        CharacterNoclipManager.simulationConn:Disconnect()
+        CharacterNoclipManager.simulationConn = nil
+    end
+    if CharacterNoclipManager.characterConn then
+        CharacterNoclipManager.characterConn:Disconnect()
+        CharacterNoclipManager.characterConn = nil
+    end
+    if CharacterNoclipManager.descendantConn then
+        CharacterNoclipManager.descendantConn:Disconnect()
+        CharacterNoclipManager.descendantConn = nil
+    end
+    CharacterNoclipRestore()
+    CharacterNoclipManager.character = nil
+end
+
+local function CharacterNoclipAcquire(owner)
+    CharacterNoclipManager.owners[owner] = true
+    CharacterNoclipStartMonitor()
+    CharacterNoclipEnforce()
+end
+
+local function CharacterNoclipRelease(owner)
+    CharacterNoclipManager.owners[owner] = nil
+    if not CharacterNoclipIsActive() then
+        CharacterNoclipStopMonitor()
+    end
+end
+
+local RaidNoclip = { enabled = false }
+
+local function StartRaidNoclip()
+    if RaidNoclip.enabled then return end
+    RaidNoclip.enabled = true
+    CharacterNoclipAcquire("Raid")
+end
+
 local function StopRaidNoclip()
-    if RaidNoclip.conn then
-        RaidNoclip.conn:Disconnect()
-        RaidNoclip.conn = nil
-    end
-    if RaidNoclip.descConn then
-        RaidNoclip.descConn:Disconnect()
-        RaidNoclip.descConn = nil
-    end
-    for part, previous in pairs(RaidNoclip.saved) do
-        pcall(function()
-            if part.Parent then part.CanCollide = previous end
-        end)
-    end
-    RaidNoclip.saved = setmetatable({}, { __mode = "k" })
-    RaidNoclip.char = nil
+    if not RaidNoclip.enabled then return end
+    RaidNoclip.enabled = false
+    CharacterNoclipRelease("Raid")
 end
 
 local function UpdateRaidNoclip()
@@ -2229,6 +2327,18 @@ local function UpdateRaidNoclip()
         StartRaidNoclip()
     else
         StopRaidNoclip()
+    end
+end
+
+local BoneNoclipEnabled = false
+local function UpdateBoneNoclip()
+    local wanted = _G.AutoBone == true or _G.BoneBringNPCs == true
+    if wanted and not BoneNoclipEnabled then
+        BoneNoclipEnabled = true
+        CharacterNoclipAcquire("BoneFarm")
+    elseif not wanted and BoneNoclipEnabled then
+        BoneNoclipEnabled = false
+        CharacterNoclipRelease("BoneFarm")
     end
 end
 
@@ -2377,6 +2487,270 @@ local function GetNearestRaidEnemy(root)
         end
     end
     return nearest
+end
+
+-- Search only the hostile NPCs that belong to Haunted Castle.
+local function GetHauntedCastleEnemies()
+    local containers, seenContainers = {}, {}
+    local function add(container)
+        if container and not seenContainers[container] then
+            seenContainers[container] = true
+            containers[#containers + 1] = container
+        end
+    end
+    -- Hostile castle mobs live in the Enemies containers. Avoid Workspace.NPCs:
+    -- that folder can also contain friendly vendors/quest NPCs with similar names.
+    add(Workspace:FindFirstChild("Enemies"))
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    if worldOrigin then add(worldOrigin:FindFirstChild("Enemies")) end
+
+    local result, seenModels = {}, {}
+    for _, container in ipairs(containers) do
+        local candidates = {}
+        for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("Model") then candidates[#candidates + 1] = child end
+        end
+        for _, descendant in ipairs(container:GetDescendants()) do
+            if descendant:IsA("Model") then candidates[#candidates + 1] = descendant end
+        end
+        for _, candidate in ipairs(candidates) do
+            if not seenModels[candidate] and IsHauntedCastleEnemy(candidate) then
+                seenModels[candidate] = true
+                local hum = candidate:FindFirstChildOfClass("Humanoid")
+                    or candidate:FindFirstChildWhichIsA("Humanoid", true)
+                local root = candidate:FindFirstChild("HumanoidRootPart", true)
+                    or candidate.PrimaryPart
+                    or candidate:FindFirstChildWhichIsA("BasePart", true)
+                if hum and hum.Health > 0 and root and root:IsA("BasePart") then
+                    result[#result + 1] = { Model = candidate, Humanoid = hum, Root = root }
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function GetNearestBoneEnemy(root)
+    if not (root and root.Parent) then return nil end
+    local nearest, nearestDistance = nil, math.huge
+    for _, enemy in ipairs(GetHauntedCastleEnemies()) do
+        local distance = (enemy.Root.Position - root.Position).Magnitude
+        if distance < nearestDistance then
+            nearest, nearestDistance = enemy, distance
+        end
+    end
+    return nearest, nearestDistance
+end
+
+local BoneFarmThread = nil
+local BoneBringThread = nil
+local BoneFarmAnchor = nil
+local BoneFarmAnchorRoot = nil
+local BoneBringJobs = {}
+local BONE_BRING_RANGE = 1250
+local BONE_BRING_MAX = 32
+local BONE_BRING_PER_SCAN = 8
+
+local function BoneGatherPosition(rootPosition, slot)
+    local ring = math.floor((slot - 1) / 12)
+    local index = (slot - 1) % 12
+    local angle = (index / 12) * math.pi * 2
+    local radius = 4 + ring * 2.5
+    return rootPosition + Vector3.new(math.cos(angle) * radius, -2.5, math.sin(angle) * radius)
+end
+
+local function BoneBringCleanup(model, job)
+    if job.PositionMover then pcall(function() job.PositionMover:Destroy() end) end
+    if job.Attachment then pcall(function() job.Attachment:Destroy() end) end
+    for part, previous in pairs(job.SavedCollisions or {}) do
+        if part and part.Parent then pcall(function() part.CanCollide = previous end) end
+    end
+    if BoneBringJobs[model] == job then BoneBringJobs[model] = nil end
+end
+
+local function BoneBringScan()
+    local char = LocalPlayer.Character
+    local playerRoot = char and char:FindFirstChild("HumanoidRootPart")
+    local playerHum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (playerRoot and playerHum and playerHum.Health > 0) then return end
+
+    pcall(function()
+        if sethiddenproperty then
+            sethiddenproperty(LocalPlayer, "SimulationRadius", 1000)
+            sethiddenproperty(LocalPlayer, "MaxSimulationRadius", 1000)
+        end
+    end)
+
+    local active = 0
+    for model, job in pairs(BoneBringJobs) do
+        local hum = model and model.Parent and (model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true))
+        local mobRoot = model and model.Parent and (model:FindFirstChild("HumanoidRootPart", true) or model.PrimaryPart)
+        if not (_G.BoneBringNPCs and model.Parent and hum and hum.Health > 0 and mobRoot and mobRoot.Parent) then
+            BoneBringCleanup(model, job)
+        else
+            active = active + 1
+            local slot = job.Slot or active
+            local destination = BoneGatherPosition(playerRoot.Position, slot)
+            if job.PositionMover and job.PositionMover.Parent then
+                job.PositionMover.Position = destination
+            end
+            -- Keep NPC body parts non-collidable while they are grouped, then restore exact prior values.
+            for part in pairs(job.SavedCollisions or {}) do
+                if part.Parent and part.CanCollide then pcall(function() part.CanCollide = false end) end
+            end
+            if (mobRoot.Position - destination).Magnitude > 90 then
+                pcall(function()
+                    mobRoot.AssemblyLinearVelocity = Vector3.zero
+                    mobRoot.AssemblyAngularVelocity = Vector3.zero
+                    mobRoot.CFrame = CFrame.new(destination)
+                end)
+            end
+        end
+    end
+    if active >= BONE_BRING_MAX then return end
+
+    local candidates = {}
+    for _, enemy in ipairs(GetHauntedCastleEnemies()) do
+        local model = enemy.Model
+        if not BoneBringJobs[model] then
+            local distance = (enemy.Root.Position - playerRoot.Position).Magnitude
+            if distance <= BONE_BRING_RANGE then
+                candidates[#candidates + 1] = { Enemy = enemy, Distance = distance }
+            end
+        end
+    end
+    table.sort(candidates, function(a, b) return a.Distance < b.Distance end)
+
+    local remaining = math.min(BONE_BRING_PER_SCAN, BONE_BRING_MAX - active)
+    for i = 1, math.min(remaining, #candidates) do
+        local enemy = candidates[i].Enemy
+        local model, mobRoot = enemy.Model, enemy.Root
+        local job = { Slot = active + i, SavedCollisions = {} }
+        for _, part in ipairs(model:GetDescendants()) do
+            if part:IsA("BasePart") then
+                job.SavedCollisions[part] = part.CanCollide
+                if part.CanCollide then pcall(function() part.CanCollide = false end) end
+            end
+        end
+        local ok, mover, attachment = pcall(function()
+            local att = Instance.new("Attachment")
+            att.Name = "NidalBoneBringAttachment"
+            att.Parent = mobRoot
+
+            local align = Instance.new("AlignPosition")
+            align.Name = "NidalBoneBringAlignPosition"
+            align.Mode = Enum.PositionAlignmentMode.OneAttachment
+            align.Attachment0 = att
+            align.Position = BoneGatherPosition(playerRoot.Position, job.Slot)
+            align.MaxForce = 1000000000
+            align.MaxVelocity = 180
+            align.Responsiveness = 200
+            align.ApplyAtCenterOfMass = true
+            align.RigidityEnabled = false
+            align.Parent = mobRoot
+            return align, att
+        end)
+        if ok and mover and attachment then
+            job.PositionMover = mover
+            job.Attachment = attachment
+            BoneBringJobs[model] = job
+        else
+            for part, previous in pairs(job.SavedCollisions) do
+                if part.Parent then pcall(function() part.CanCollide = previous end) end
+            end
+        end
+    end
+end
+
+local function StartBoneBringLoop()
+    if BoneBringThread then
+        local ok, status = pcall(coroutine.status, BoneBringThread)
+        if ok and status ~= "dead" then return end
+    end
+    BoneBringThread = task.spawn(function()
+        while _G.BoneBringNPCs do
+            pcall(BoneBringScan)
+            task.wait(0.12)
+        end
+        local toClean = {}
+        for model, job in pairs(BoneBringJobs) do toClean[#toClean + 1] = { model, job } end
+        for _, item in ipairs(toClean) do BoneBringCleanup(item[1], item[2]) end
+        BoneBringThread = nil
+    end)
+end
+
+local function StopBoneBringLoop()
+    _G.BoneBringNPCs = false
+    local toClean = {}
+    for model, job in pairs(BoneBringJobs) do toClean[#toClean + 1] = { model, job } end
+    for _, item in ipairs(toClean) do BoneBringCleanup(item[1], item[2]) end
+end
+
+local function StartAutoBoneLoop()
+    if BoneFarmThread then
+        local ok, status = pcall(coroutine.status, BoneFarmThread)
+        if ok and status ~= "dead" then return end
+    end
+    BoneFarmThread = task.spawn(function()
+        while _G.AutoBone do
+            if not World3 then
+                RaidNotifyLimited("bone-third-sea", "Auto Bone fonctionne uniquement dans la Third Sea, au Château hanté.", 12)
+                task.wait(2)
+            elseif _G.RaidAutoComplete or _G.RaidInstantKill45 then
+                RaidNotifyLimited("bone-raid-conflict", "Désactive Auto Raid avant d'utiliser Auto Bone : les deux déplacements partagent le même personnage.", 12)
+                task.wait(1)
+            else
+                local char = LocalPlayer.Character
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if not (root and hum and hum.Health > 0) then
+                    task.wait(0.5)
+                else
+                    local positionMover, orientationMover = EnsureRaidFlight(root)
+                    if positionMover and orientationMover then
+                        if _G.BoneBringNPCs then
+                            -- When bringing is enabled, hold a stable point so the NPC cluster does not chase the player.
+                            if not BoneFarmAnchor or BoneFarmAnchorRoot ~= root then
+                                BoneFarmAnchorRoot = root
+                                BoneFarmAnchor = root.Position + Vector3.new(0, 18, 0)
+                            end
+                            positionMover.Position = BoneFarmAnchor
+                            orientationMover.CFrame = root.CFrame
+                        else
+                            BoneFarmAnchor = nil
+                            BoneFarmAnchorRoot = nil
+                            local target = GetNearestBoneEnemy(root)
+                            if target then
+                                positionMover.Position = target.Root.Position + Vector3.new(0, 18, 0)
+                                orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
+                                local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
+                                if not tool then
+                                    RaidNotifyLimited("bone-no-tool", "NPC détectés, mais aucune arme ou style de combat n'est équipé.", 12)
+                                end
+                                RaidNotifyLimited("bone-target", "Auto Bone : cible " .. target.Model.Name, 5)
+                            else
+                                -- Enemies respawn in waves; hold position and rescan instead of exiting.
+                                positionMover.Position = root.Position + Vector3.new(0, 12, 0)
+                                RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté à proximité. Attente du respawn ou vérifie que tu es sur l'île.", 12)
+                            end
+                        end
+                    end
+                    task.wait(0.08)
+                end
+            end
+        end
+        BoneFarmAnchor = nil
+        BoneFarmAnchorRoot = nil
+        if not (_G.RaidAutoComplete or _G.RaidInstantKill45) then ClearRaidFlight() end
+        BoneFarmThread = nil
+    end)
+end
+
+local function StopAutoBoneLoop()
+    _G.AutoBone = false
+    BoneFarmAnchor = nil
+    BoneFarmAnchorRoot = nil
+    if not (_G.RaidAutoComplete or _G.RaidInstantKill45) then ClearRaidFlight() end
 end
 
 local function StartRaidFarmLoop()
@@ -2706,6 +3080,31 @@ CreateToggleWithHotkey(RJR["Raid"], {
     Callback = Bind("RaidAutoAwaken")
 }, "RaidAutoAwaken")
 
+-- Haunted Castle Bone farm: independent from Raid settings.
+CreateToggleWithHotkey(RJR["Bone"], {
+    Title = "Auto Bone",
+    Description = "Vole vers les ennemis du Château hanté et les attaque automatiquement.",
+    Value = ConfigGet("AutoBone"),
+    Callback = function(v)
+        _G.AutoBone = v
+        UpdateBoneNoclip()
+        if v then StartAutoBoneLoop() else StopAutoBoneLoop() end
+        SaveConfiguration()
+    end
+}, "AutoBone")
+CreateToggleWithHotkey(RJR["Bone"], {
+    Title = "Bring NPC",
+    Description = "Rassemble les ennemis du Château hanté autour de toi pour les toucher ensemble.",
+    Value = ConfigGet("BoneBringNPCs"),
+    Callback = function(v)
+        _G.BoneBringNPCs = v
+        UpdateBoneNoclip()
+        if v then StartBoneBringLoop() else StopBoneBringLoop() end
+        if not v then BoneFarmAnchor = nil; BoneFarmAnchorRoot = nil end
+        SaveConfiguration()
+    end
+}, "BoneBringNPCs")
+
 -- Reprendre automatiquement le farm si les options étaient activées dans la config.
 UpdateRaidNoclip()
 if _G.RaidAutoComplete or _G.RaidInstantKill45 then
@@ -2714,6 +3113,9 @@ end
 if _G.RaidAutoComplete then
     StartAutoRaidLaunchLoop()
 end
+UpdateBoneNoclip()
+if _G.AutoBone then StartAutoBoneLoop() end
+if _G.BoneBringNPCs then StartBoneBringLoop() end
 
 CreateToggleWithHotkey(RJR[L("主要功能")], {
     Title = L("自动武装色"),
@@ -3478,92 +3880,19 @@ CreateToggleWithHotkey(RJR[L("主要功能")], {
 
 local Noclip = {}
 Noclip.conn = nil
-Noclip.descConn = nil
-Noclip.char = nil
-Noclip.parts = nil
-Noclip.saved = nil
-
-do
-local function NoclipStrip(part, saved)
-    if part:IsA("BasePart") and part.CanCollide then
-        saved[part] = true
-        part.CanCollide = false
-    end
-end
-
-local function NoclipRestore(saved)
-    if not saved then return end
-    for part in pairs(saved) do
-        pcall(function()
-            if part.Parent then
-                part.CanCollide = true
-            end
-        end)
-    end
-end
-
-local function NoclipBind(char)
-    NoclipRestore(Noclip.saved)
-    Noclip.saved = {}
-    Noclip.char = char
-    Noclip.parts = {}
-    if Noclip.descConn then
-        Noclip.descConn:Disconnect()
-        Noclip.descConn = nil
-    end
-    for _, d in ipairs(char:GetDescendants()) do
-        if d:IsA("BasePart") then
-            Noclip.parts[#Noclip.parts + 1] = d
-            NoclipStrip(d, Noclip.saved)
-        end
-    end
-    Noclip.descConn = char.DescendantAdded:Connect(function(d)
-        if d:IsA("BasePart") then
-            Noclip.parts[#Noclip.parts + 1] = d
-            NoclipStrip(d, Noclip.saved)
-        end
-    end)
-end
 
 function Noclip.Start()
     if Noclip.conn then return end
-    Noclip.saved = {}
-    local char = LocalPlayer.Character
-    if char then NoclipBind(char) end
-    Noclip.conn = RunService.Stepped:Connect(function()
-        local current = LocalPlayer.Character
-        if not current then return end
-        if current ~= Noclip.char then
-            NoclipBind(current)
-            return
-        end
-        local parts = Noclip.parts
-        for i = #parts, 1, -1 do
-            local part = parts[i]
-            if not part.Parent then
-                table.remove(parts, i)
-            elseif part.CanCollide then
-                part.CanCollide = false
-            end
-        end
-    end)
+    Noclip.conn = true
+    CharacterNoclipAcquire("Manual")
 end
 
 function Noclip.Stop()
-    if Noclip.conn then
-        Noclip.conn:Disconnect()
-        Noclip.conn = nil
-    end
-    if Noclip.descConn then
-        Noclip.descConn:Disconnect()
-        Noclip.descConn = nil
-    end
-    NoclipRestore(Noclip.saved)
-    Noclip.char = nil
-    Noclip.parts = nil
-    Noclip.saved = nil
+    if not Noclip.conn then return end
+    Noclip.conn = nil
+    CharacterNoclipRelease("Manual")
 end
-end
+
 if _G.Noclip then Noclip.Start() end
 CreateToggleWithHotkey(RJR[L("主要功能")], {
     Title = L("穿墙"),
