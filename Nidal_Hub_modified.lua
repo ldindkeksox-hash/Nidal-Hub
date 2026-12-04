@@ -678,9 +678,10 @@ local Window = WindUI:CreateWindow({
         Icon = "sparkles",
         CornerRadius = UDim.new(0, 14),
         StrokeThickness = 2,
-        Enabled = true,
+        -- Le bouton flottant permanent est créé séparément juste après la fenêtre.
+        Enabled = false,
         OnlyMobile = false,
-        Draggable = true,
+        Draggable = false,
         OnlyIcon = false,
         Color = ColorSequence.new(
             Color3.fromRGB(151, 105, 255),
@@ -689,6 +690,98 @@ local Window = WindUI:CreateWindow({
     },
     ToggleKey = Enum.KeyCode.G,
 })
+
+-- Bouton Nidal Hub permanent : reste visible lorsque la fenêtre est ouverte
+-- ou masquée et permet de basculer son affichage sans arrêter les fonctions.
+do
+    local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+    local previousGui = playerGui:FindFirstChild("NidalHubPersistentToggle")
+    if previousGui then
+        previousGui:Destroy()
+    end
+
+    local TweenService = game:GetService("TweenService")
+    local toggleGui = Instance.new("ScreenGui")
+    toggleGui.Name = "NidalHubPersistentToggle"
+    toggleGui.ResetOnSpawn = false
+    toggleGui.IgnoreGuiInset = true
+    toggleGui.DisplayOrder = 10006
+    toggleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    toggleGui.Parent = playerGui
+
+    local toggleButton = Instance.new("TextButton")
+    toggleButton.Name = "NidalHubToggleButton"
+    toggleButton.AnchorPoint = Vector2.new(0.5, 0)
+    toggleButton.Position = UDim2.new(0.5, 0, 0, 9)
+    toggleButton.Size = UDim2.fromOffset(154, 40)
+    toggleButton.BackgroundColor3 = Color3.fromRGB(15, 19, 38)
+    toggleButton.BackgroundTransparency = 0.06
+    toggleButton.BorderSizePixel = 0
+    toggleButton.AutoButtonColor = false
+    toggleButton.Text = "✦  Nidal Hub"
+    toggleButton.TextColor3 = Color3.fromRGB(244, 247, 255)
+    toggleButton.Font = Enum.Font.GothamBold
+    toggleButton.TextSize = 14
+    toggleButton.ZIndex = 20
+    toggleButton.Parent = toggleGui
+
+    local buttonCorner = Instance.new("UICorner")
+    buttonCorner.CornerRadius = UDim.new(0, 13)
+    buttonCorner.Parent = toggleButton
+
+    local buttonStroke = Instance.new("UIStroke")
+    buttonStroke.Thickness = 1.8
+    buttonStroke.Transparency = 0.08
+    buttonStroke.Color = Color3.fromRGB(151, 105, 255)
+    buttonStroke.Parent = toggleButton
+
+    local strokeGradient = Instance.new("UIGradient")
+    strokeGradient.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(151, 105, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 211, 235)),
+    })
+    strokeGradient.Parent = buttonStroke
+
+    local backgroundGradient = Instance.new("UIGradient")
+    backgroundGradient.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(24, 22, 52)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(12, 31, 48)),
+    })
+    backgroundGradient.Rotation = 0
+    backgroundGradient.Parent = toggleButton
+
+    local buttonScale = Instance.new("UIScale")
+    buttonScale.Scale = 1
+    buttonScale.Parent = toggleButton
+
+    local function animateScale(scale)
+        TweenService:Create(
+            buttonScale,
+            TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            { Scale = scale }
+        ):Play()
+    end
+
+    toggleButton.MouseEnter:Connect(function()
+        animateScale(1.045)
+        TweenService:Create(buttonStroke, TweenInfo.new(0.16), { Transparency = 0 }):Play()
+    end)
+
+    toggleButton.MouseLeave:Connect(function()
+        animateScale(1)
+        TweenService:Create(buttonStroke, TweenInfo.new(0.16), { Transparency = 0.08 }):Play()
+    end)
+
+    toggleButton.Activated:Connect(function()
+        animateScale(0.96)
+        task.delay(0.08, function()
+            if buttonScale and buttonScale.Parent then
+                animateScale(1)
+            end
+        end)
+        Window:Toggle()
+    end)
+end
 
 -- Petite signature visuelle dans la barre supérieure.
 Window:Tag({ Title = "NIDAL", Icon = "sparkles", Color = Color3.fromRGB(30, 211, 235) })
