@@ -43,6 +43,7 @@ local Defaults = {
     RaidAutoAwaken          = false,
     AutoBone                = false,
     BoneBringNPCs            = false,
+    AutoRandomBone           = false,
     AutoSoru                = false,
 
     translateSpeed          = 50,
@@ -3148,6 +3149,109 @@ CreateToggleWithHotkey(RJR["Bone"], {
         SaveConfiguration()
     end
 }, "BoneBringNPCs")
+
+-- Auto Random Bone: spend 50 Bones at the Death King for one Random Surprise.
+-- The server limits this to 10 purchases per 2 hours. We verify the replicated
+-- Bones value after each request and back off if the server rejects the roll.
+do
+    local autoRandomBoneThread = nil
+
+    local function FindPlayerBonesValue()
+        local data = LocalPlayer:FindFirstChild("Data")
+        if not data then return nil end
+        local value = data:FindFirstChild("Bones", true)
+        if value and value:IsA("ValueBase") then return value end
+        return nil
+    end
+
+    local function StartAutoRandomBoneLoop()
+        if autoRandomBoneThread then
+            local ok, status = pcall(coroutine.status, autoRandomBoneThread)
+            if ok and status ~= "dead" then return end
+        end
+
+        autoRandomBoneThread = task.spawn(function()
+            local nextAttemptAt = 0
+            local confirmedPurchaseTimes = {}
+            while _G.AutoRandomBone do
+                if not World3 then
+                    RaidNotifyLimited("auto-random-bone-third-sea", "Auto Random Bone fonctionne dans la Third Sea, au Château hanté.", 15)
+                    task.wait(5)
+                else
+                    local bonesValue = FindPlayerBonesValue()
+                    if not bonesValue then
+                        RaidNotifyLimited("auto-random-bone-no-data", "Impossible de lire la quantité de Bones dans Data. Auto Random Bone attend.", 15)
+                        task.wait(5)
+                    elseif bonesValue.Value < 50 then
+                        RaidNotifyLimited("auto-random-bone-low", "Auto Random Bone : il faut au moins 50 Bones pour un Random Surprise.", 15)
+                        task.wait(8)
+                    else
+                        local now = os.clock()
+                        while #confirmedPurchaseTimes > 0 and now - confirmedPurchaseTimes[1] >= 7200 do
+                            table.remove(confirmedPurchaseTimes, 1)
+                        end
+                        if #confirmedPurchaseTimes >= 10 then
+                            local waitLeft = math.max(1, 7200 - (now - confirmedPurchaseTimes[1]))
+                            RaidNotifyLimited("auto-random-bone-limit", "Limite de 10 Random Surprises atteinte. Attente du renouvellement de la limite serveur.", 30)
+                            nextAttemptAt = now + math.min(waitLeft, 30)
+                            task.wait(1)
+                        elseif now < nextAttemptAt then
+                            task.wait(1)
+                        else
+                            local commF = GetCommF()
+                            if not (commF and commF:IsA("RemoteFunction")) then
+                                RaidNotifyLimited("auto-random-bone-remote", "Auto Random Bone : RemoteFunction CommF_ indisponible.", 15)
+                                nextAttemptAt = now + 10
+                                task.wait(2)
+                            else
+                                local before = bonesValue.Value
+                                local ok, result = pcall(function()
+                                    return commF:InvokeServer("Bones", "Buy", 1, 1)
+                                end)
+                                local after = before
+                                local checkUntil = os.clock() + 4
+                                repeat
+                                    task.wait(0.25)
+                                    local refreshedValue = FindPlayerBonesValue()
+                                    if refreshedValue then after = refreshedValue.Value end
+                                    if (before - after) >= 50 then break end
+                                until os.clock() >= checkUntil or not _G.AutoRandomBone
+
+                                if ok and (before - after) >= 50 then
+                                    confirmedPurchaseTimes[#confirmedPurchaseTimes + 1] = os.clock()
+                                    RaidNotifyLimited("auto-random-bone-bought", "Random Surprise acheté : 50 Bones utilisés.", 2)
+                                    nextAttemptAt = os.clock() + 4
+                                else
+                                    local detail = not ok and tostring(result) or "aucune dépense de 50 Bones confirmée"
+                                    RaidNotifyLimited("auto-random-bone-rejected", "Aucun achat confirmé (limite Death King, proximité ou réponse serveur). Nouvelle tentative dans 5 minutes. " .. detail, 30)
+                                    nextAttemptAt = os.clock() + 300
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            autoRandomBoneThread = nil
+        end)
+    end
+
+    CreateToggleWithHotkey(RJR["Bone"], {
+        Title = "Auto Random Bone",
+        Description = "Achète un Random Surprise au Death King pour 50 Bones (maximum serveur : 10 achats toutes les 2 heures).",
+        Value = ConfigGet("AutoRandomBone"),
+        Callback = function(v)
+            _G.AutoRandomBone = v
+            if v then
+                StartAutoRandomBoneLoop()
+            end
+            SaveConfiguration()
+        end
+    }, "AutoRandomBone")
+
+    if _G.AutoRandomBone then
+        StartAutoRandomBoneLoop()
+    end
+end
 
 -- Reprendre automatiquement le farm si les options étaient activées dans la config.
 UpdateRaidNoclip()
