@@ -117,7 +117,7 @@ local Defaults = {
     HopMaxPlayers           = 12,
     HopMinBounty            = 3000001,
     HopMaxBounty            = 999999999,
-    Theme                   = "Dark",
+    Theme                   = "Nidal",
     ToggleHotkeys           = {},
 }
 
@@ -324,7 +324,7 @@ task.spawn(function()
 end)
 
 local Translations = {
-    ["人挤人中心"] = "RJR",
+    ["人挤人中心"] = "Nidal Hub",
     ["主要功能"] = "Main",
     ["杀戮光环"] = "Aura",
     ["ESP"] = "ESP",
@@ -632,44 +632,77 @@ end
 
 _G.FOVMode = _G.SilentAimFOVMode or "跟随鼠标"
 local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/realkismile/RJRHub/refs/heads/main/UI"))()
+
+-- Nidal Hub: thème sombre bleu nuit avec accents violet/cyan.
+-- Le thème est ajouté à WindUI pour conserver le sélecteur de thèmes existant.
+WindUI:AddTheme({
+    Name = "Nidal",
+    Dark = true,
+    Glass = Color3.fromRGB(10, 13, 28),
+    Accent = Color3.fromRGB(151, 105, 255),
+    Accent2 = Color3.fromRGB(30, 211, 235),
+    Outline = Color3.fromRGB(103, 119, 164),
+    Text = Color3.fromRGB(241, 245, 255),
+    Placeholder = Color3.fromRGB(139, 151, 181),
+})
+
 local availableThemesCheck = WindUI:GetThemes()
-if not availableThemesCheck[_G.Theme] then
-    _G.Theme = "Dark"
+-- Les anciennes configurations en thème Dark passent sur le nouveau thème Nidal.
+if _G.Theme == "Dark" or not availableThemesCheck[_G.Theme] then
+    _G.Theme = "Nidal"
 end
 WindUI:SetTheme(_G.Theme)
+
 local Window = WindUI:CreateWindow({
-    Title = L("人挤人中心"),
-    Author = ".gg/rjrhub",
+    Title = "Nidal Hub",
+    -- Author volontairement absent : aucun lien Discord/site n'est affiché dans l'en-tête.
     Folder = "WindUI",
-    Size = UDim2.fromOffset(640, 520),
+    Size = UDim2.fromOffset(760, 560),
+    MinSize = Vector2.new(620, 460),
+    MaxSize = Vector2.new(1100, 820),
+    SideBarWidth = 184,
+    Radius = 22,
     Theme = _G.Theme,
-    Font = "ComicNeueAngular",
-    HideSearchBar = true,
+    Font = "BuilderSans",
+    HideSearchBar = false,
+    ShowTabTitle = true,
+    Resizable = true,
+    Transparent = true,
+    Topbar = {
+        ButtonsType = "Mac",
+    },
+    Icon = "sparkles",
+    IconThemed = true,
     OpenButton = {
-        Title = "RJR Hub",
-        CornerRadius = UDim.new(1, 0),
-        StrokeThickness = 3,
+        Title = "Nidal Hub",
+        Icon = "sparkles",
+        CornerRadius = UDim.new(0, 14),
+        StrokeThickness = 2,
         Enabled = true,
         OnlyMobile = false,
         Draggable = true,
         OnlyIcon = false,
         Color = ColorSequence.new(
-            Color3.fromHex("#FF4444"),
-            Color3.fromHex("#FF8800")
+            Color3.fromRGB(151, 105, 255),
+            Color3.fromRGB(30, 211, 235)
         ),
     },
     ToggleKey = Enum.KeyCode.G,
 })
+
+-- Petite signature visuelle dans la barre supérieure.
+Window:Tag({ Title = "NIDAL", Icon = "sparkles", Color = Color3.fromRGB(30, 211, 235) })
+
 local RJR = {
-    [L("主要功能")] = Window:Tab({ Title = L("主要功能") }),
-    [L("杀戮光环")] = Window:Tab({ Title = L("杀戮光环") }),
-    ["ESP"]     = Window:Tab({ Title = "ESP" }),
-    [L("绘制")]     = Window:Tab({ Title = L("FOV") }),
-    [L("传送")]     = Window:Tab({ Title = L("传送") }),
-    [L("杂项")]     = Window:Tab({ Title = L("杂项") }),
-    [L("商店")]     = Window:Tab({ Title = L("商店") }),
-    [L("服务器")]   = Window:Tab({ Title = L("服务器") }),
-    [L("设置")]     = Window:Tab({ Title = L("设置") }),
+    [L("主要功能")] = Window:Tab({ Title = L("主要功能"), Icon = "zap" }),
+    [L("杀戮光环")] = Window:Tab({ Title = L("杀戮光环"), Icon = "flame" }),
+    ["ESP"]     = Window:Tab({ Title = "ESP", Icon = "eye" }),
+    [L("绘制")]     = Window:Tab({ Title = L("FOV"), Icon = "target" }),
+    [L("传送")]     = Window:Tab({ Title = L("传送"), Icon = "map-pin" }),
+    [L("杂项")]     = Window:Tab({ Title = L("杂项"), Icon = "sliders-horizontal" }),
+    [L("商店")]     = Window:Tab({ Title = L("商店"), Icon = "shopping-bag" }),
+    [L("服务器")]   = Window:Tab({ Title = L("服务器"), Icon = "server" }),
+    [L("设置")]     = Window:Tab({ Title = L("设置"), Icon = "settings" }),
 }
 local function ConfigGet(key)
     return _G[key]
@@ -2833,7 +2866,7 @@ do
         t.Position = UDim2.new(0.469327301, 0, 0, 0)
         t.Size = UDim2.new(0, 100, 0, 28)
         t.Font = Enum.Font.SourceSans
-        t.Text = "RJR FLY"
+        t.Text = "NIDAL FLY"
         t.TextColor3 = Color3.fromRGB(0, 0, 0)
         t.TextScaled = true
         t.TextSize = 14
