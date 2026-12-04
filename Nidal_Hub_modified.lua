@@ -1634,17 +1634,37 @@ local function FruitNamesMatch(a, b)
     return na ~= "" and nb ~= "" and (na == nb)
 end
 
-local function HasPhysicalFruitTool(expectedName)
+-- Snapshot existing physical fruit tools so an already-held fruit is NEVER
+-- mistaken for a newly un-stored fruit.
+local function SnapshotPhysicalFruitTools()
+    local snapshot = {}
     local containers = { LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }
     for _, cont in ipairs(containers) do
         if cont then
             for _, tool in ipairs(cont:GetChildren()) do
                 if tool:IsA("Tool") then
+                    snapshot[tool] = true
+                end
+            end
+        end
+    end
+    return snapshot
+end
+
+local function FindNewPhysicalFruitTool(expectedName, snapshot)
+    local containers = { LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }
+    for _, cont in ipairs(containers) do
+        if cont then
+            for _, tool in ipairs(cont:GetChildren()) do
+                if tool:IsA("Tool") and not snapshot[tool] then
                     local tooltip = string.lower(tostring(tool.ToolTip or ""))
-                    local toolName = string.lower(tool.Name)
+                    local toolName = tool.Name
+                    local originalName = tool:GetAttribute("OriginalName")
                     local looksLikeFruit = tooltip:find("fruit", 1, true) ~= nil
-                        or toolName:find(" fruit", 1, true) ~= nil
-                    if looksLikeFruit and (not expectedName or FruitNamesMatch(tool.Name, expectedName)) then
+                        or string.lower(toolName):find("fruit", 1, true) ~= nil
+                        or (type(originalName) == "string" and originalName ~= "")
+                    if looksLikeFruit and (FruitNamesMatch(toolName, expectedName)
+                        or (type(originalName) == "string" and FruitNamesMatch(originalName, expectedName))) then
                         return tool
                     end
                 end
@@ -1715,9 +1735,10 @@ local function LoadCheapestRaidFruit()
         return false
     end
 
-    -- Load exactly one copy. On the next pass, re-read getInventoryFruits;
-    -- this naturally handles duplicates (for example four Rockets) one by one.
+    -- Load exactly one stored copy. Snapshot first so a fruit already in the
+    -- Backpack/Character cannot be mistaken for the result of this request.
     local candidate = candidates[1]
+    local beforeTools = SnapshotPhysicalFruitTools()
     local okLoad, response = pcall(function()
         return commF:InvokeServer("LoadFruit", candidate.Name)
     end)
@@ -1728,7 +1749,7 @@ local function LoadCheapestRaidFruit()
 
     local deadline = os.clock() + 5
     repeat
-        local tool = HasPhysicalFruitTool(candidate.Name)
+        local tool = FindNewPhysicalFruitTool(candidate.Name, beforeTools)
         if tool then
             WindUI:Notify({
                 Title = "Raid Chip",
@@ -1742,7 +1763,7 @@ local function LoadCheapestRaidFruit()
 
     WindUI:Notify({
         Title = "Raid Chip",
-        Content = "LoadFruit was sent, but the fruit did not appear in Backpack/Character.",
+        Content = "No NEW stored fruit appeared. Existing equipped/backpack fruits were ignored.",
         Duration = 4
     })
     return false
@@ -1759,19 +1780,15 @@ local function EnsureRaidChip(allowUnstore)
     if allowUnstore == nil then allowUnstore = true end
     local paymentFruit
     if allowUnstore then
-        -- Only unstore one fruit at a time, always the cheapest eligible fruit.
-        -- If a physical fruit is already out, reuse it instead of un-storing another.
-        paymentFruit = HasPhysicalFruitTool()
-        if not paymentFruit then
-            local loaded, loadedTool = false, nil
-            local okLoad = pcall(function()
-                loaded, loadedTool = LoadCheapestRaidFruit()
-            end)
-            if not okLoad or not loaded then return false end
-            paymentFruit = loadedTool or HasPhysicalFruitTool()
-        end
-        if not paymentFruit then return false end
-        -- The Scientist's fruit-trade option requires the physical fruit to be held.
+        -- Always select from the STORED inventory. Never reuse a physical fruit
+        -- already held/equipped or sitting in the Backpack.
+        local loaded, loadedTool = false, nil
+        local okLoad = pcall(function()
+            loaded, loadedTool = LoadCheapestRaidFruit()
+        end)
+        if not okLoad or not loaded or not loadedTool then return false end
+        paymentFruit = loadedTool
+        -- Only the fresh tool produced by LoadFruit may be equipped for payment.
         if not EquipRaidPaymentFruit(paymentFruit) then return false end
     end
 
@@ -1983,8 +2000,8 @@ task.spawn(function()
     while true do
         if _G.RaidAutoBuyChip and not HasRaidChip() then
             pcall(function() EnsureRaidChip(_G.RaidAutoUnstoreBelow1m == true) end)
-            -- With unstore enabled, retries are slow; an already-un-stored fruit is reused
-            -- and the next stored fruit is only selected after the previous one is consumed.
+            -- With unstore enabled, retries are slow; every attempt reads stored inventory
+            -- and only equips a newly-created physical fruit tool from that request.
             task.wait(_G.RaidAutoUnstoreBelow1m and 15 or 10)
         else
             task.wait(0.8)
