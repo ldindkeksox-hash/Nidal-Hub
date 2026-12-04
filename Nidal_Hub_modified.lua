@@ -966,22 +966,49 @@ local RegisterHit = Net:WaitForChild("RE/RegisterHit")
 local RemoteSeed = Net:FindFirstChild("seed")
 local State = { FoundRemote = nil, FoundRemoteId = nil, LastAttack = 0 }
 
-local function GetActiveRaidIsland()
+local function GetRaidIslandPosition(island)
+    if not island then return nil end
+    if island:IsA("BasePart") then return island.Position end
+    if island:IsA("Model") then
+        local ok, pivot = pcall(function() return island:GetPivot() end)
+        if ok and pivot then return pivot.Position end
+    end
+    local part = island:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+-- Choose the island nearest to the player. The previous implementation always
+-- selected Island 5 whenever it existed, even while the player was on Island 1.
+local function GetActiveRaidIsland(referenceRoot)
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
     if not locations then return nil, nil end
-    for index = 5, 1, -1 do
-        local island = locations:FindFirstChild("Island " .. tostring(index))
-        if island then return index, island end
+
+    if not referenceRoot then
+        local character = LocalPlayer.Character
+        referenceRoot = character and character:FindFirstChild("HumanoidRootPart")
     end
-    return nil, nil
+
+    local bestIndex, bestIsland, bestDistance = nil, nil, math.huge
+    for index = 1, 5 do
+        local island = locations:FindFirstChild("Island " .. tostring(index))
+        local position = GetRaidIslandPosition(island)
+        if island and position then
+            local distance = referenceRoot and (position - referenceRoot.Position).Magnitude or (6 - index)
+            if distance < bestDistance then
+                bestIndex, bestIsland, bestDistance = index, island, distance
+            end
+        end
+    end
+    return bestIndex, bestIsland
 end
 
 local function RaidAttackEnabled()
+    -- Auto Complete must keep the raid attack loop enabled even if the game
+    -- temporarily streams out the Locations folder between island transitions.
+    if _G.RaidAutoComplete == true then return true end
     local islandIndex = GetActiveRaidIsland()
-    if not islandIndex then return false end
-    return _G.RaidAutoComplete == true
-        or (_G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5))
+    return _G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5)
 end
 
 task.spawn(function()
@@ -1919,18 +1946,111 @@ local function TriggerRaid()
     btn = btn:FindFirstChild("Main") or btn
 
     local detector = btn:FindFirstChild("ClickDetector")
-    if detector and fireclickdetector then
-        pcall(fireclickdetector, detector)
-        return true
+    if detector and type(fireclickdetector) == "function" then
+        local ok = pcall(fireclickdetector, detector)
+        return ok and true or false
     end
 
     local prompt = btn:FindFirstChild("ProximityPrompt")
-    if prompt and fireproximityprompt then
-        pcall(fireproximityprompt, prompt)
-        return true
+    if prompt and type(fireproximityprompt) == "function" then
+        local ok = pcall(fireproximityprompt, prompt)
+        return ok and true or false
     end
 
     return false
+end
+
+-- Auto-launch: while Auto Complete Raid is enabled, start a new raid whenever
+-- no raid is running and a Special Microchip is available. The separate
+-- Auto Buy Chip / Auto Unstore loop remains responsible for obtaining chips.
+local autoRaidLaunchThread = nil
+
+local function IsRaidCurrentlyActive()
+    -- The in-game raid timer is the clearest active-raid signal when it exists.
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    local mainGui = playerGui and playerGui:FindFirstChild("Main")
+    local timer = mainGui and mainGui:FindFirstChild("Timer")
+    if timer and timer:IsA("GuiObject") and timer.Visible then
+        return true
+    end
+
+    -- Island 1-5 are created in _WorldOrigin during a raid. Check all five,
+    -- not only the nearest island, so transitions between islands are covered.
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
+    if locations then
+        for index = 1, 5 do
+            if locations:FindFirstChild("Island " .. tostring(index)) then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+local function StartAutoRaidLaunchLoop()
+    if autoRaidLaunchThread then
+        local ok, status = pcall(coroutine.status, autoRaidLaunchThread)
+        if ok and status ~= "dead" then return end
+    end
+
+    autoRaidLaunchThread = task.spawn(function()
+        local nextAttemptAt = 0
+        local warnedNoChipOption = false
+
+        while _G.RaidAutoComplete do
+            if IsRaidCurrentlyActive() then
+                -- A raid is underway. Do not click the summon button again.
+                nextAttemptAt = 0
+                warnedNoChipOption = false
+                task.wait(1)
+            elseif HasRaidChip() then
+                warnedNoChipOption = false
+                if os.clock() >= nextAttemptAt then
+                    -- Cooldown prevents repeated clicks while the raid instance
+                    -- and timer are still loading after the summon interaction.
+                    nextAttemptAt = os.clock() + 12
+                    local result = TriggerRaid()
+                    if result == true then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Raid launch requested. Waiting for the raid to start...",
+                            Duration = 4
+                        })
+                    elseif result == "nobutton" then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Raid summon button not found in this sea.",
+                            Duration = 5
+                        })
+                    else
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Could not activate the raid summon button. Retrying shortly.",
+                            Duration = 5
+                        })
+                    end
+                end
+                task.wait(0.5)
+            else
+                -- Do not purchase or unstore here: the existing Auto Buy Chip
+                -- worker owns that process and preserves the working Fix 4 logic.
+                if not (_G.RaidAutoBuyChip == true or _G.RaidAutoUnstoreBelow1m == true)
+                    and not warnedNoChipOption then
+                    WindUI:Notify({
+                        Title = "Raid",
+                        Content = "Waiting for a Special Microchip. Enable Auto Buy Chip or obtain one first.",
+                        Duration = 6
+                    })
+                    warnedNoChipOption = true
+                end
+                task.wait(1)
+            end
+        end
+
+        autoRaidLaunchThread = nil
+    end)
 end
 
 local function GetRaidIslandCFrame(island)
@@ -1994,20 +2114,19 @@ end
 
 local function GetNearestRaidEnemy(root, islandCFrame)
     local enemies = Workspace:FindFirstChild("Enemies")
-    if not (root and enemies and islandCFrame) then return nil end
+    if not (root and enemies) then return nil end
 
+    -- Use distance from the player as the primary filter. Island markers can be
+    -- streamed late or have a pivot far from the actual NPC spawn area, so they
+    -- must not prevent a nearby living raid NPC from being selected.
     local nearest, nearestDistance = nil, math.huge
     for _, model in ipairs(enemies:GetChildren()) do
         if model:IsA("Model") then
             local humanoid = model:FindFirstChildOfClass("Humanoid")
             local enemyRoot = model:FindFirstChild("HumanoidRootPart")
             if humanoid and humanoid.Health > 0 and enemyRoot and enemyRoot:IsA("BasePart") then
-                -- Search the raid area across neighboring islands so the character can
-                -- continue toward the next group after the current island is cleared.
-                local islandDistance = (enemyRoot.Position - islandCFrame.Position).Magnitude
                 local playerDistance = (enemyRoot.Position - root.Position).Magnitude
-                if islandDistance <= 1800 and playerDistance <= 1800
-                    and playerDistance < nearestDistance then
+                if playerDistance <= 1800 and playerDistance < nearestDistance then
                     nearestDistance = playerDistance
                     nearest = { Model = model, Humanoid = humanoid, Root = enemyRoot }
                 end
@@ -2025,13 +2144,19 @@ local function StartRaidFarmLoop()
 
     raidFarmThread = task.spawn(function()
         while _G.RaidAutoComplete or _G.RaidInstantKill45 do
-            local islandIndex, island = GetActiveRaidIsland()
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local islandIndex, island = GetActiveRaidIsland(root)
             local shouldMove = _G.RaidAutoComplete
                 or (_G.RaidInstantKill45 and (islandIndex == 4 or islandIndex == 5))
 
-            local char = LocalPlayer.Character
-            local root = char and char:FindFirstChild("HumanoidRootPart")
             local islandCFrame = GetRaidIslandCFrame(island)
+            -- Some servers stream island markers late or remove them briefly
+            -- during transitions. Keep target-following alive using the player's
+            -- current position as the search anchor instead of stopping flight.
+            if root and not islandCFrame then
+                islandCFrame = root.CFrame
+            end
 
             if root and islandCFrame and shouldMove then
                 local positionMover, gyroMover = EnsureRaidFlight(root)
@@ -2052,7 +2177,8 @@ local function StartRaidFarmLoop()
                             local hoverPosition = target.Root.Position + Vector3.new(0, 26, 0)
                             positionMover.Position = hoverPosition
                             gyroMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
-                            -- Update less frequently and keep a target for longer before rescanning.
+                            -- Keep the slower movement feel, but reacquire immediately
+                            -- when this NPC dies or disappears.
                             task.wait(0.18)
                         until tick() - targetStarted >= 7
                     else
@@ -2217,7 +2343,10 @@ CreateToggleWithHotkey(RJR["Raid"], {
     Value = ConfigGet("RaidAutoComplete"),
     Callback = function(v)
         _G.RaidAutoComplete = v
-        if v then StartRaidFarmLoop() end
+        if v then
+            StartRaidFarmLoop()
+            StartAutoRaidLaunchLoop()
+        end
         SaveConfiguration()
     end
 }, "RaidAutoComplete")
@@ -2260,6 +2389,9 @@ CreateToggleWithHotkey(RJR["Raid"], {
 -- Reprendre automatiquement le farm si les options étaient activées dans la config.
 if _G.RaidAutoComplete or _G.RaidInstantKill45 then
     StartRaidFarmLoop()
+end
+if _G.RaidAutoComplete then
+    StartAutoRaidLaunchLoop()
 end
 
 CreateToggleWithHotkey(RJR[L("主要功能")], {
