@@ -1928,36 +1928,108 @@ local function EnsureRaidChip(allowUnstore)
     return invokeOk and HasRaidChip() or false
 end
 
+-- Find the raid activator by its object name instead of relying only on the
+-- old fixed CircleIsland path. The Second Sea raid room was moved in Update 29,
+-- so that legacy path may no longer exist on current maps.
+local function FindRaidActivator(root)
+    if not root then return nil, nil end
+
+    local candidates = {}
+    if root.Name == "RaidSummon2" or root.Name == "RaidSummon" or root.Name == "RaidSummonButton" then
+        candidates[#candidates + 1] = root
+    end
+    for _, obj in ipairs(root:GetDescendants()) do
+        if obj.Name == "RaidSummon2" or obj.Name == "RaidSummon" or obj.Name == "RaidSummonButton" then
+            candidates[#candidates + 1] = obj
+        end
+    end
+
+    -- Prefer the common current/legacy object name when multiple candidates exist.
+    table.sort(candidates, function(a, b)
+        local function rank(obj)
+            if obj.Name == "RaidSummon2" then return 1 end
+            if obj.Name == "RaidSummon" then return 2 end
+            return 3
+        end
+        return rank(a) < rank(b)
+    end)
+
+    for _, summon in ipairs(candidates) do
+        local button = summon:FindFirstChild("Button", true) or summon
+        local main = button:FindFirstChild("Main", true) or button
+        local detector = main:FindFirstChildWhichIsA("ClickDetector", true)
+            or summon:FindFirstChildWhichIsA("ClickDetector", true)
+        local prompt = main:FindFirstChildWhichIsA("ProximityPrompt", true)
+            or summon:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if detector or prompt then
+            return detector, prompt
+        end
+    end
+    return nil, nil
+end
+
 local function TriggerRaid()
     local map = Workspace:FindFirstChild("Map")
+    if not map then
+        local ok, loadedMap = pcall(function()
+            return Workspace:WaitForChild("Map", 4)
+        end)
+        if ok then map = loadedMap end
+    end
     if not map then return "nobutton" end
 
-    local holder, btn
+    -- Try likely sea-specific containers first, then scan the whole Map. This
+    -- handles the relocated Hot and Cold raid room as well as Castle on the Sea.
+    local preferredNames = {}
     if World3 then
-        holder = map:FindFirstChild("Boat Castle")
-        btn = holder and holder:FindFirstChild("RaidSummon2")
+        preferredNames = { "Boat Castle", "Castle on the Sea" }
     elseif World2 then
-        holder = map:FindFirstChild("CircleIsland")
-        btn = holder and holder:FindFirstChild("RaidSummon2")
+        preferredNames = { "Hot and Cold", "HotAndCold", "Laboratory", "Raid Room", "RaidRoom", "CircleIsland" }
+    else
+        preferredNames = { "Boat Castle", "Castle on the Sea", "Hot and Cold", "HotAndCold", "Laboratory", "Raid Room", "RaidRoom", "CircleIsland" }
     end
-    if not btn then return "nobutton" end
 
-    btn = btn:FindFirstChild("Button") or btn
-    btn = btn:FindFirstChild("Main") or btn
+    local roots, seen = {}, {}
+    for _, name in ipairs(preferredNames) do
+        local area = map:FindFirstChild(name, true)
+        if area and not seen[area] then
+            seen[area] = true
+            roots[#roots + 1] = area
+        end
+    end
+    if not seen[map] then
+        roots[#roots + 1] = map
+    end
 
-    local detector = btn:FindFirstChild("ClickDetector")
+    local detector, prompt
+    for _, root in ipairs(roots) do
+        detector, prompt = FindRaidActivator(root)
+        if detector or prompt then break end
+    end
+
+    if not detector and not prompt then
+        -- Some map versions parent the interaction outside Workspace.Map.
+        detector, prompt = FindRaidActivator(Workspace)
+    end
+
     if detector and type(fireclickdetector) == "function" then
         local ok = pcall(fireclickdetector, detector)
-        return ok and true or false
+        if ok then return true end
     end
 
-    local prompt = btn:FindFirstChild("ProximityPrompt")
     if prompt and type(fireproximityprompt) == "function" then
         local ok = pcall(fireproximityprompt, prompt)
-        return ok and true or false
+        if ok then return true end
     end
 
-    return false
+    if World1 and not World2 and not World3 then
+        return "wrongsea"
+    end
+    if (detector and type(fireclickdetector) ~= "function")
+        or (prompt and type(fireproximityprompt) ~= "function") then
+        return "noexecutor"
+    end
+    return "nobutton"
 end
 
 -- Auto-launch: while Auto Complete Raid is enabled, start a new raid whenever
@@ -2021,8 +2093,20 @@ local function StartAutoRaidLaunchLoop()
                     elseif result == "nobutton" then
                         WindUI:Notify({
                             Title = "Raid",
-                            Content = "Raid summon button not found in this sea.",
-                            Duration = 5
+                            Content = "Raid button not found. Go to the raid room (Hot and Cold in Sea 2 or Castle on the Sea in Sea 3), then retry.",
+                            Duration = 7
+                        })
+                    elseif result == "wrongsea" then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Raids can only be started in Sea 2 or Sea 3.",
+                            Duration = 6
+                        })
+                    elseif result == "noexecutor" then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Your executor does not expose a ClickDetector/ProximityPrompt trigger.",
+                            Duration = 6
                         })
                     else
                         WindUI:Notify({
