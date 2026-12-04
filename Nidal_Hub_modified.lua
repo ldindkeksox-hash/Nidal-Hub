@@ -1695,135 +1695,154 @@ end
 local function LoadCheapestRaidFruit()
     local commF = GetCommF()
     if not commF then
-        WindUI:Notify({ Title = "Raid Chip", Content = "Diagnostic: CommF_ remote unavailable.", Duration = 5 })
+        WindUI:Notify({ Title = "Raid Chip", Content = "CommF_ remote unavailable.", Duration = 5 })
         return false
     end
 
-    -- Read only the stored inventory. The returned Name is passed unchanged to LoadFruit.
-    local okStored, stored = pcall(function()
+    -- Some game versions currently return nil from getInventoryFruits.
+    -- In that case, use GetFruits only as a CATALOGUE of names/prices, then
+    -- ask LoadFruit for each candidate in ascending price order. The server
+    -- itself decides whether that fruit is actually stored on this account.
+    local storedOk, stored = pcall(function()
         return commF:InvokeServer("getInventoryFruits")
     end)
-    if not okStored then
-        WindUI:Notify({ Title = "Raid Chip", Content = "getInventoryFruits failed: " .. tostring(stored), Duration = 6 })
-        return false
-    end
-    if type(stored) ~= "table" then
-        WindUI:Notify({ Title = "Raid Chip", Content = "getInventoryFruits returned " .. typeof(stored) .. ", not a table.", Duration = 6 })
-        return false
-    end
 
-    -- Build a price lookup from the fruit catalogue, but never use the catalogue
-    -- itself as proof that the player owns a fruit.
     local priceByName = {}
-    local okShop, shop = pcall(function()
-        return commF:InvokeServer("GetFruits")
-    end)
-    if okShop and type(shop) == "table" then
-        for _, item in pairs(shop) do
-            if type(item) == "table" and type(item.Name) == "string" then
-                local p = tonumber(item.Price)
-                if p then priceByName[NormalizeFruitName(item.Name)] = p end
-            end
+    local candidatesByName = {}
+
+    local function AddCandidate(name, price)
+        if type(name) ~= "string" or name == "" then return end
+        price = tonumber(price)
+        if not price or price >= RAID_FRUIT_MAX_PRICE then return end
+        local key = NormalizeFruitName(name)
+        if key == "" then return end
+        local current = candidatesByName[key]
+        if not current or price < current.Price then
+            candidatesByName[key] = { Name = name, Price = price }
         end
     end
 
-    local candidates, inventoryPreview = {}, {}
-    local entryCount, namedCount = 0, 0
-    for _, item in pairs(stored) do
-        if type(item) == "table" then
-            entryCount += 1
-            local name = item.Name or item.name or item.FruitName
-            if type(name) == "string" and name ~= "" then
-                namedCount += 1
-                local normalizedName = NormalizeFruitName(name)
+    -- First choice: authoritative stored-inventory rows, if the endpoint
+    -- returns a table on this game server.
+    if storedOk and type(stored) == "table" then
+        for _, item in pairs(stored) do
+            if type(item) == "table" then
+                local name = item.Name or item.name or item.FruitName
                 local price = tonumber(item.Price or item.price)
-                    or priceByName[normalizedName]
-                    or RAID_FRUIT_FALLBACK_PRICES[normalizedName]
-                local category = string.lower(tostring(item.Type or item.Category or item.Rarity or ""))
-                local isSkin = item.IsSkin == true or item.Skin == true
-                    or category:find("skin", 1, true) ~= nil
-                    or string.lower(name):find("skin", 1, true) ~= nil
-                local count = item.Count or item.count or item.Amount or item.amount
-                inventoryPreview[#inventoryPreview + 1] = name .. " (price=" .. tostring(price or "unknown")
-                    .. ", count=" .. tostring(count or "?") .. ")"
-                if price and price < RAID_FRUIT_MAX_PRICE and not isSkin then
-                    candidates[#candidates + 1] = { Name = name, Price = price }
+                if type(name) == "string" and name ~= "" then
+                    local normalized = NormalizeFruitName(name)
+                    price = price or RAID_FRUIT_FALLBACK_PRICES[normalized]
+                    AddCandidate(name, price)
                 end
             end
         end
     end
 
+    -- Fallback: GetFruits is a public catalogue, NOT proof of ownership.
+    -- We never assume the player owns these rows; LoadFruit is tested one by
+    -- one and only a newly-created fruit Tool counts as success.
+    local catalogue
+    for _, args in ipairs({ { "GetFruits", false }, { "GetFruits" } }) do
+        local ok, result = pcall(function()
+            return commF:InvokeServer(unpack(args))
+        end)
+        if ok and type(result) == "table" and next(result) ~= nil then
+            catalogue = result
+            break
+        end
+    end
+
+    if type(catalogue) == "table" then
+        for _, item in pairs(catalogue) do
+            if type(item) == "table" and type(item.Name) == "string" then
+                local price = tonumber(item.Price)
+                if price then
+                    priceByName[NormalizeFruitName(item.Name)] = price
+                    AddCandidate(item.Name, price)
+                end
+            end
+        end
+    end
+
+    -- Keep a small price catalogue as a last resort if GetFruits is also
+    -- unavailable. These names are still validated by LoadFruit on the server.
+    local fallbackDisplayNames = {
+        rocket = "Rocket", spin = "Spin", blade = "Blade", spring = "Spring",
+        bomb = "Bomb", smoke = "Smoke", spike = "Spike", flame = "Flame",
+        ice = "Ice", sand = "Sand", dark = "Dark", eagle = "Eagle",
+        diamond = "Diamond", light = "Light", rubber = "Rubber",
+        ghost = "Ghost", magma = "Magma",
+    }
+    for key, price in pairs(RAID_FRUIT_FALLBACK_PRICES) do
+        AddCandidate(fallbackDisplayNames[key] or key, price)
+    end
+
+    local candidates = {}
+    for _, candidate in pairs(candidatesByName) do
+        candidates[#candidates + 1] = candidate
+    end
     table.sort(candidates, function(a, b)
         if a.Price == b.Price then return a.Name < b.Name end
         return a.Price < b.Price
     end)
 
     if #candidates == 0 then
-        local preview = #inventoryPreview > 0 and table.concat(inventoryPreview, " | ", 1, math.min(4, #inventoryPreview))
-            or "no entries with a Name field"
-        WindUI:Notify({
-            Title = "Raid Unstore Diagnostic",
-            Content = "Stored rows=" .. tostring(entryCount) .. ", named=" .. tostring(namedCount)
-                .. ". No priced fruit below 1m. " .. preview,
-            Duration = 8
-        })
+        local why = (not storedOk and ("getInventoryFruits error: " .. tostring(stored)))
+            or (storedOk and type(stored) ~= "table" and ("getInventoryFruits returned " .. typeof(stored)))
+            or "no fruit candidates available"
+        WindUI:Notify({ Title = "Raid Chip", Content = why .. ". GetFruits catalogue was empty too.", Duration = 7 })
         return false
     end
 
-    local candidate = candidates[1]
-    local beforeTools = SnapshotPhysicalFruitTools()
-    WindUI:Notify({
-        Title = "Raid Unstore Diagnostic",
-        Content = "Trying stored fruit: " .. candidate.Name .. " (" .. tostring(candidate.Price) .. ")",
-        Duration = 4
-    })
+    local tried = 0
+    for _, candidate in ipairs(candidates) do
+        tried += 1
+        local beforeTools = SnapshotPhysicalFruitTools()
+        local okLoad, response = pcall(function()
+            return commF:InvokeServer("LoadFruit", candidate.Name)
+        end)
 
-    -- The known server return value is important: false/nil means the server did
-    -- not accept the request, so do not proceed to the NPC payment step.
-    local okLoad, response = pcall(function()
-        return commF:InvokeServer("LoadFruit", candidate.Name)
-    end)
-    if not okLoad then
-        WindUI:Notify({ Title = "Raid Unstore Diagnostic", Content = "LoadFruit remote error: " .. tostring(response), Duration = 7 })
-        return false
-    end
-    -- Some client builds return nil even when the server successfully performs
-    -- LoadFruit. Do not treat the return value alone as proof of failure; wait
-    -- for a fresh physical fruit Tool, which is the observable success signal.
-
-    -- Once LoadFruit has been invoked, find the newly-created physical fruit tool.
-    -- Compare identity first (never accept an item that existed before this request).
-    local deadline = os.clock() + 8
-    repeat
-        local tool = FindNewPhysicalFruitTool(candidate.Name, beforeTools)
-        if tool then
-            WindUI:Notify({
-                Title = "Raid Chip",
-                Content = "Unstored " .. candidate.Name .. " successfully. Preparing fruit payment.",
-                Duration = 4
-            })
-            return true, tool
-        end
-        task.wait(0.2)
-    until os.clock() >= deadline
-
-    -- Give useful evidence if the server returned true but the client did not see
-    -- a matching new Tool. This distinguishes a server-side issue from detection.
-    local newNames = {}
-    for _, cont in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
-        if cont then
-            for _, tool in ipairs(cont:GetChildren()) do
-                if tool:IsA("Tool") and not beforeTools[tool] then
-                    newNames[#newNames + 1] = tool.Name
+        if not okLoad then
+            -- A transport error should not cause another request to be sent
+            -- immediately; wait briefly, then try the next catalogue name.
+            task.wait(0.25)
+        else
+            -- LoadFruit may return nil on some versions, so tool creation is
+            -- the decisive signal. Existing equipped/backpack tools are ignored.
+            local waitUntil = os.clock() + ((response == true) and 5 or 1.1)
+            repeat
+                local newTool = FindNewPhysicalFruitTool(candidate.Name, beforeTools)
+                if newTool then
+                    WindUI:Notify({
+                        Title = "Raid Chip",
+                        Content = "Unstored " .. candidate.Name .. " (" .. tostring(candidate.Price) .. ").",
+                        Duration = 4
+                    })
+                    return true, newTool
                 end
+                task.wait(0.15)
+            until os.clock() >= waitUntil
+
+            -- If the server explicitly accepted the request but no new Tool
+            -- appeared, stop rather than risk loading a second fruit blindly.
+            if response == true then
+                WindUI:Notify({
+                    Title = "Raid Unstore Diagnostic",
+                    Content = "LoadFruit accepted " .. candidate.Name .. ", but no new fruit Tool appeared. No other fruit was requested.",
+                    Duration = 7
+                })
+                return false
             end
+            task.wait(0.12)
         end
     end
+
+    local sourceNote = (storedOk and type(stored) == "table")
+        and ("stored inventory had " .. tostring(#candidates) .. " candidates")
+        or "getInventoryFruits returned nil; tested the fruit catalogue"
     WindUI:Notify({
         Title = "Raid Unstore Diagnostic",
-        Content = "No new fruit Tool after LoadFruit(" .. candidate.Name .. "). Response="
-            .. tostring(response) .. ". New tools: "
-            .. (#newNames > 0 and table.concat(newNames, ", ", 1, math.min(4, #newNames)) or "none"),
+        Content = "No LoadFruit candidate succeeded. " .. sourceNote .. ". Tried " .. tostring(tried) .. " names, from cheapest upward.",
         Duration = 8
     })
     return false
