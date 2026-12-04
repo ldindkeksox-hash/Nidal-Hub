@@ -1876,9 +1876,16 @@ local function LoadCheapestRaidFruit()
     return false
 end
 
+-- Forward declaration: chip purchase/unstore must wait until the current raid ends.
+local IsRaidCurrentlyActive
 local raidChipRequestBusy = false
+-- Short grace period after pressing the summon button, before the raid timer/islands replicate.
+local raidChipHoldUntil = 0
 local function EnsureRaidChip(allowUnstore)
     if HasRaidChip() then return true end
+    if (IsRaidCurrentlyActive and IsRaidCurrentlyActive()) or os.clock() < raidChipHoldUntil then
+        return false
+    end
     if raidChipRequestBusy then return false end
 
     local commF = GetCommF()
@@ -2038,7 +2045,7 @@ end
 -- Auto Buy Chip / Auto Unstore loop remains responsible for obtaining chips.
 local autoRaidLaunchThread = nil
 
-local function IsRaidCurrentlyActive()
+IsRaidCurrentlyActive = function()
     -- The in-game raid timer is the clearest active-raid signal when it exists.
     local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
     local mainGui = playerGui and playerGui:FindFirstChild("Main")
@@ -2074,7 +2081,8 @@ local function StartAutoRaidLaunchLoop()
 
         while _G.RaidAutoComplete do
             if IsRaidCurrentlyActive() then
-                -- A raid is underway. Do not click the summon button again.
+                -- A raid is underway. Do not click the summon button or prepare another chip.
+                raidChipHoldUntil = 0
                 nextAttemptAt = 0
                 warnedNoChipOption = false
                 task.wait(1)
@@ -2086,6 +2094,7 @@ local function StartAutoRaidLaunchLoop()
                     nextAttemptAt = os.clock() + 12
                     local result = TriggerRaid()
                     if result == true then
+                        raidChipHoldUntil = os.clock() + 40
                         WindUI:Notify({
                             Title = "Raid",
                             Content = "Raid launch requested. Waiting for the raid to start...",
@@ -2197,8 +2206,9 @@ local function EnsureRaidFlight(root)
         alignPosition.Attachment0 = att
         alignPosition.Position = root.Position
         alignPosition.MaxForce = 1000000000
-        alignPosition.MaxVelocity = 90
-        alignPosition.Responsiveness = 40
+        -- Faster travel between raid islands; MaxVelocity is the movement cap.
+        alignPosition.MaxVelocity = 180
+        alignPosition.Responsiveness = 100
         alignPosition.ApplyAtCenterOfMass = true
         alignPosition.RigidityEnabled = false
         alignPosition.Parent = root
@@ -2209,8 +2219,8 @@ local function EnsureRaidFlight(root)
         alignOrientation.Attachment0 = att
         alignOrientation.CFrame = root.CFrame
         alignOrientation.MaxTorque = 1000000000
-        alignOrientation.MaxAngularVelocity = 90
-        alignOrientation.Responsiveness = 35
+        alignOrientation.MaxAngularVelocity = 150
+        alignOrientation.Responsiveness = 90
         alignOrientation.RigidityEnabled = false
         alignOrientation.Parent = root
         return att, alignPosition, alignOrientation
@@ -2225,6 +2235,32 @@ local function EnsureRaidFlight(root)
     raidFlightPosition = position
     raidFlightOrientation = orientation
     return position, orientation
+end
+
+local function GetRaidIslandByIndex(index)
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
+    if not locations or not index or index < 1 or index > 5 then return nil end
+    return locations:FindFirstChild("Island " .. tostring(index))
+end
+
+local function GetRaidIslandIndexAtPosition(position)
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
+    if not (locations and position) then return nil end
+
+    local bestIndex, bestDistance = nil, math.huge
+    for index = 1, 5 do
+        local island = locations:FindFirstChild("Island " .. tostring(index))
+        local cf = GetRaidIslandCFrame(island)
+        if cf then
+            local distance = (position - cf.Position).Magnitude
+            if distance < bestDistance then
+                bestIndex, bestDistance = index, distance
+            end
+        end
+    end
+    return bestIndex
 end
 
 local function GetNearestRaidEnemy(root)
@@ -2267,7 +2303,7 @@ local function GetNearestRaidEnemy(root)
                     or model:FindFirstChildWhichIsA("BasePart", true)
                 if humanoid and humanoid.Health > 0 and enemyRoot and enemyRoot:IsA("BasePart") then
                     local distance = (enemyRoot.Position - root.Position).Magnitude
-                    if distance <= 2600 and distance < nearestDistance then
+                    if distance <= 6000 and distance < nearestDistance then
                         nearestDistance = distance
                         nearest = { Model = model, Humanoid = humanoid, Root = enemyRoot }
                     end
@@ -2286,6 +2322,8 @@ local function StartRaidFarmLoop()
 
     raidFarmThread = task.spawn(function()
         local lastTargetName = nil
+        local raidProgressIndex = 0
+
         while _G.RaidAutoComplete or _G.RaidInstantKill45 do
             local stepOk, stepError = pcall(function()
                 local char = LocalPlayer.Character
@@ -2312,6 +2350,7 @@ local function StartRaidFarmLoop()
                 if not IsRaidCurrentlyActive() then
                     ClearRaidFlight()
                     lastTargetName = nil
+                    raidProgressIndex = 0
                     RaidNotifyLimited("waiting-raid", "Auto Raid est activé, mais aucun raid n'est détecté. Entre dans la salle et démarre le raid ; en Second Sea, la porte du Laboratory doit être ouverte.", 12)
                     task.wait(0.4)
                     return
@@ -2325,6 +2364,11 @@ local function StartRaidFarmLoop()
 
                 local target = GetNearestRaidEnemy(root)
                 if target then
+                    local targetIslandIndex = GetRaidIslandIndexAtPosition(target.Root.Position) or islandIndex
+                    if targetIslandIndex then
+                        raidProgressIndex = math.max(raidProgressIndex, targetIslandIndex)
+                    end
+
                     local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
                     if not tool then
                         RaidNotifyLimited("no-weapon", "NPC détecté, mais aucune arme/outils n'est équipé. Équipe un style de combat, une épée ou un fruit pour que Fast Attack puisse frapper.", 12)
@@ -2332,23 +2376,48 @@ local function StartRaidFarmLoop()
 
                     if lastTargetName ~= target.Model.Name then
                         lastTargetName = target.Model.Name
-                        RaidNotifyLimited("target-acquired", "Cible détectée : " .. tostring(target.Model.Name), 4)
+                        RaidNotifyLimited("target-acquired", "Cible détectée : " .. tostring(target.Model.Name)
+                            .. (targetIslandIndex and (" | Île " .. tostring(targetIslandIndex)) or ""), 4)
                     end
 
-                    -- Hover above the nearest living NPC; the existing Fast Attack loop handles hits.
+                    -- Hover above the closest remaining NPC. Once an island is empty,
+                    -- the next island's newly spawned NPCs become the next targets.
                     positionMover.Position = target.Root.Position + Vector3.new(0, 24, 0)
                     orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
-                    task.wait(0.12)
+                    task.wait(0.06)
                 else
                     lastTargetName = nil
-                    local islandCFrame = GetRaidIslandCFrame(island)
-                    if islandCFrame then
-                        positionMover.Position = islandCFrame.Position + Vector3.new(0, 45, 0)
+
+                    -- Raids advance in order from Island 1 through Island 5. The
+                    -- next island may exist before its NPCs spawn, so move there
+                    -- and keep scanning instead of hovering over the cleared island.
+                    local nextIndex
+                    if raidProgressIndex <= 0 then
+                        -- At raid start use the island nearest the initial spawn.
+                        nextIndex = islandIndex or 1
                     else
-                        positionMover.Position = root.Position + Vector3.new(0, 8, 0)
+                        -- After an island has had targets, advance strictly to its successor.
+                        nextIndex = raidProgressIndex + 1
                     end
-                    RaidNotifyLimited("no-raid-npc", "Raid détecté, mais aucun NPC vivant n'a été trouvé dans Workspace.Enemies / RaidEnemies. Vérifie que les ennemis sont apparus ; si oui, envoie une capture de l'Explorer ou de l'écran.", 10)
-                    task.wait(0.5)
+
+                    local nextIsland = GetRaidIslandByIndex(nextIndex)
+                    local nextIslandCFrame = GetRaidIslandCFrame(nextIsland)
+                    if nextIslandCFrame then
+                        positionMover.Position = nextIslandCFrame.Position + Vector3.new(0, 50, 0)
+                        orientationMover.CFrame = CFrame.lookAt(root.Position, nextIslandCFrame.Position)
+                        RaidNotifyLimited("moving-next-island", "Île précédente terminée ou sans ennemis. Déplacement vers l'île " .. tostring(nextIndex) .. ".", 5)
+                    elseif nextIndex <= 5 then
+                        -- The next island may not have streamed in yet. Do not
+                        -- fall back to the previous island's center.
+                        positionMover.Position = root.Position + Vector3.new(0, 8, 0)
+                        RaidNotifyLimited("waiting-next-island", "En attente du chargement de l'île " .. tostring(nextIndex) .. "...", 8)
+                    else
+                        -- Island 5 is clear; wait for the game's completion/teleport
+                        -- transition, then the raid-active state resets the tracker.
+                        positionMover.Position = root.Position + Vector3.new(0, 8, 0)
+                        RaidNotifyLimited("raid-final-clear", "Aucun ennemi détecté sur l'île 5. En attente de la fin du raid.", 8)
+                    end
+                    task.wait(0.25)
                 end
             end)
 
@@ -2382,7 +2451,13 @@ task.spawn(function()
         -- callback/config state where the visual switch is on but its global is false.
         local autoUnstore = (_G.RaidAutoUnstoreBelow1m == true)
         local autoBuy = (_G.RaidAutoBuyChip == true) or autoUnstore
-        if autoBuy and not HasRaidChip() then
+        -- Never buy a second chip or unstore another fruit while a raid is active.
+        -- After the raid timer/island instance disappears, the next cycle can prepare
+        -- exactly one chip for the next raid.
+        local raidActive = IsRaidCurrentlyActive()
+        if raidActive then raidChipHoldUntil = 0 end
+        local launchGrace = os.clock() < raidChipHoldUntil
+        if autoBuy and not raidActive and not launchGrace and not HasRaidChip() then
             EnsureRaidChip(autoUnstore)
             task.wait(autoUnstore and 15 or 10)
         else
@@ -2443,6 +2518,7 @@ local function StartAutoFlee()
                             result = TriggerRaid()
                         end
                         if result == true then
+                            raidChipHoldUntil = os.clock() + 40
                             WindUI:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 召唤袭击"), Duration = 3 })
                             task.spawn(function()
                                 task.wait(8)
