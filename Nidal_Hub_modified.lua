@@ -2547,9 +2547,12 @@ local BoneBringThread = nil
 local BoneFarmAnchor = nil
 local BoneFarmAnchorRoot = nil
 local BoneBringJobs = {}
-local BONE_BRING_RANGE = 1250
-local BONE_BRING_MAX = 32
-local BONE_BRING_PER_SCAN = 8
+-- Bring NPCs only inside the currently farmed Haunted Castle zone.
+-- Pulling every enemy type from the whole island into one point can leave the
+-- NPC visually near the player while the server still tracks it at its spawn.
+local BONE_BRING_RANGE = 360
+local BONE_BRING_MAX = 8
+local BONE_BRING_PER_SCAN = 4
 
 local function BoneGatherPosition(rootPosition, slot)
     local ring = math.floor((slot - 1) / 12)
@@ -2574,18 +2577,53 @@ local function BoneBringScan()
     local playerHum = char and char:FindFirstChildOfClass("Humanoid")
     if not (playerRoot and playerHum and playerHum.Health > 0) then return end
 
-    pcall(function()
-        if sethiddenproperty then
-            sethiddenproperty(LocalPlayer, "SimulationRadius", 1000)
-            sethiddenproperty(LocalPlayer, "MaxSimulationRadius", 1000)
+    -- These four enemy types occupy separate Haunted Castle areas. Keep each
+    -- magnet pass local to one area instead of dragging the whole island at once.
+    local function GetBoneZoneKey(name)
+        local lower = string.lower(tostring(name or ""))
+        if lower:find("reborn skeleton", 1, true) or lower == "ghost" then
+            return "graveyard"
+        elseif lower:find("living zombie", 1, true) then
+            return "forest"
+        elseif lower:find("demonic soul", 1, true) then
+            return "interior"
+        elseif lower:find("posessed mummy", 1, true) or lower:find("possessed mummy", 1, true) then
+            return "basement"
         end
-    end)
+        return nil
+    end
+
+    -- Auto Bone chooses this zone. If Bring NPC is used alone, select only
+    -- the nearest local zone; never vacuum enemies from across the island.
+    local activeZone = GetBoneZoneKey(_G.BoneActiveZone)
+    if not activeZone then
+        local nearest = GetNearestBoneEnemy(playerRoot)
+        if nearest and (nearest.Root.Position - playerRoot.Position).Magnitude <= BONE_BRING_RANGE then
+            _G.BoneActiveZone = nearest.Model.Name
+            activeZone = GetBoneZoneKey(nearest.Model.Name)
+        end
+    end
+    if not activeZone then return end
+
+    local simSetter = sethiddenproperty
+    if typeof(simSetter) == "function" then
+        local simOK = pcall(function()
+            simSetter(LocalPlayer, "SimulationRadius", 1000)
+            simSetter(LocalPlayer, "MaxSimulationRadius", 1000)
+        end)
+        if not simOK then
+            RaidNotifyLimited("bone-simradius-failed", "Bring NPC : l'executor n'a pas pu régler SimulationRadius. Le serveur peut refuser le déplacement des ennemis.", 15)
+        end
+    else
+        RaidNotifyLimited("bone-simradius-missing", "Bring NPC : sethiddenproperty n'est pas disponible. Le regroupement peut rester seulement visuel.", 15)
+    end
 
     local active = 0
     for model, job in pairs(BoneBringJobs) do
         local hum = model and model.Parent and (model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true))
         local mobRoot = model and model.Parent and (model:FindFirstChild("HumanoidRootPart", true) or model.PrimaryPart)
-        if not (_G.BoneBringNPCs and model.Parent and hum and hum.Health > 0 and mobRoot and mobRoot.Parent) then
+        local sameZone = model and GetBoneZoneKey(model.Name) == activeZone
+        if not (_G.BoneBringNPCs and sameZone and model.Parent and hum and hum.Health > 0 and mobRoot and mobRoot.Parent) then
             BoneBringCleanup(model, job)
         else
             active = active + 1
@@ -2594,16 +2632,10 @@ local function BoneBringScan()
             if job.PositionMover and job.PositionMover.Parent then
                 job.PositionMover.Position = destination
             end
-            -- Keep NPC body parts non-collidable while they are grouped, then restore exact prior values.
             for part in pairs(job.SavedCollisions or {}) do
-                if part.Parent and part.CanCollide then pcall(function() part.CanCollide = false end) end
-            end
-            if (mobRoot.Position - destination).Magnitude > 90 then
-                pcall(function()
-                    mobRoot.AssemblyLinearVelocity = Vector3.zero
-                    mobRoot.AssemblyAngularVelocity = Vector3.zero
-                    mobRoot.CFrame = CFrame.new(destination)
-                end)
+                if part and part.Parent and part.CanCollide then
+                    pcall(function() part.CanCollide = false end)
+                end
             end
         end
     end
@@ -2612,7 +2644,7 @@ local function BoneBringScan()
     local candidates = {}
     for _, enemy in ipairs(GetHauntedCastleEnemies()) do
         local model = enemy.Model
-        if not BoneBringJobs[model] then
+        if not BoneBringJobs[model] and GetBoneZoneKey(model.Name) == activeZone then
             local distance = (enemy.Root.Position - playerRoot.Position).Magnitude
             if distance <= BONE_BRING_RANGE then
                 candidates[#candidates + 1] = { Enemy = enemy, Distance = distance }
@@ -2625,7 +2657,7 @@ local function BoneBringScan()
     for i = 1, math.min(remaining, #candidates) do
         local enemy = candidates[i].Enemy
         local model, mobRoot = enemy.Model, enemy.Root
-        local job = { Slot = active + i, SavedCollisions = {} }
+        local job = { Slot = active + i, Zone = activeZone, SavedCollisions = {} }
         for _, part in ipairs(model:GetDescendants()) do
             if part:IsA("BasePart") then
                 job.SavedCollisions[part] = part.CanCollide
@@ -2643,8 +2675,8 @@ local function BoneBringScan()
             align.Attachment0 = att
             align.Position = BoneGatherPosition(playerRoot.Position, job.Slot)
             align.MaxForce = 1000000000
-            align.MaxVelocity = 180
-            align.Responsiveness = 200
+            align.MaxVelocity = 150
+            align.Responsiveness = 90
             align.ApplyAtCenterOfMass = true
             align.RigidityEnabled = false
             align.Parent = mobRoot
@@ -2684,6 +2716,11 @@ local function StopBoneBringLoop()
     local toClean = {}
     for model, job in pairs(BoneBringJobs) do toClean[#toClean + 1] = { model, job } end
     for _, item in ipairs(toClean) do BoneBringCleanup(item[1], item[2]) end
+    if not _G.AutoBone then
+        _G.BoneActiveZone = nil
+        BoneFarmAnchor = nil
+        BoneFarmAnchorRoot = nil
+    end
 end
 
 local function StartAutoBoneLoop()
@@ -2708,31 +2745,38 @@ local function StartAutoBoneLoop()
                 else
                     local positionMover, orientationMover = EnsureRaidFlight(root)
                     if positionMover and orientationMover then
-                        if _G.BoneBringNPCs then
-                            -- When bringing is enabled, hold a stable point so the NPC cluster does not chase the player.
-                            if not BoneFarmAnchor or BoneFarmAnchorRoot ~= root then
+                        local target = GetNearestBoneEnemy(root)
+                        if target then
+                            -- Pick a zone anchor once, then keep the player there while
+                            -- same-zone enemies are magnetized. This avoids chasing an NPC
+                            -- that is itself being pulled toward the player's position.
+                            if _G.BoneActiveZone ~= target.Model.Name or BoneFarmAnchorRoot ~= root or not BoneFarmAnchor then
+                                _G.BoneActiveZone = target.Model.Name
                                 BoneFarmAnchorRoot = root
-                                BoneFarmAnchor = root.Position + Vector3.new(0, 18, 0)
+                                BoneFarmAnchor = target.Root.Position
                             end
-                            positionMover.Position = BoneFarmAnchor
-                            orientationMover.CFrame = root.CFrame
-                        else
-                            BoneFarmAnchor = nil
-                            BoneFarmAnchorRoot = nil
-                            local target = GetNearestBoneEnemy(root)
-                            if target then
-                                positionMover.Position = target.Root.Position + Vector3.new(0, 18, 0)
-                                orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
-                                local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
-                                if not tool then
-                                    RaidNotifyLimited("bone-no-tool", "NPC détectés, mais aucune arme ou style de combat n'est équipé.", 12)
-                                end
-                                RaidNotifyLimited("bone-target", "Auto Bone : cible " .. target.Model.Name, 5)
+                            if _G.BoneBringNPCs then
+                                positionMover.Position = BoneFarmAnchor + Vector3.new(0, 18, 0)
                             else
-                                -- Enemies respawn in waves; hold position and rescan instead of exiting.
-                                positionMover.Position = root.Position + Vector3.new(0, 12, 0)
-                                RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté à proximité. Attente du respawn ou vérifie que tu es sur l'île.", 12)
+                                BoneFarmAnchor = nil
+                                BoneFarmAnchorRoot = nil
+                                _G.BoneActiveZone = target.Model.Name
+                                positionMover.Position = target.Root.Position + Vector3.new(0, 18, 0)
                             end
+                            orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
+                            local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
+                            if not tool then
+                                RaidNotifyLimited("bone-no-tool", "NPC détectés, mais aucune arme ou style de combat n'est équipé.", 12)
+                            end
+                            RaidNotifyLimited("bone-target", "Auto Bone : zone " .. target.Model.Name, 5)
+                        else
+                            -- Keep the last zone anchor during the short respawn pause.
+                            if _G.BoneBringNPCs and BoneFarmAnchor and BoneFarmAnchorRoot == root then
+                                positionMover.Position = BoneFarmAnchor + Vector3.new(0, 18, 0)
+                            else
+                                positionMover.Position = root.Position + Vector3.new(0, 12, 0)
+                            end
+                            RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté. Attente du respawn.", 12)
                         end
                     end
                     task.wait(0.08)
