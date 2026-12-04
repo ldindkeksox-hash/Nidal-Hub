@@ -970,18 +970,46 @@ local function GetActiveRaidIsland()
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
     if not locations then return nil, nil end
-    for index = 5, 1, -1 do
+
+    -- Select the raid island closest to the character, rather than always
+    -- picking the highest numbered island when several are streamed in.
+    local character = LocalPlayer.Character
+    local playerRoot = character and character:FindFirstChild("HumanoidRootPart")
+    local bestIndex, bestIsland, bestDistance = nil, nil, math.huge
+
+    for index = 1, 5 do
         local island = locations:FindFirstChild("Island " .. tostring(index))
-        if island then return index, island end
+        if island then
+            local islandCFrame
+            if island:IsA("BasePart") then
+                islandCFrame = island.CFrame
+            elseif island:IsA("Model") then
+                local ok, pivot = pcall(function() return island:GetPivot() end)
+                if ok then islandCFrame = pivot end
+            end
+            if not islandCFrame then
+                local part = island:FindFirstChildWhichIsA("BasePart", true)
+                islandCFrame = part and part.CFrame or nil
+            end
+
+            local distance = playerRoot and islandCFrame
+                and (playerRoot.Position - islandCFrame.Position).Magnitude
+                or (6 - index)
+            if distance < bestDistance then
+                bestIndex, bestIsland, bestDistance = index, island, distance
+            end
+        end
     end
-    return nil, nil
+
+    return bestIndex, bestIsland
 end
 
 local function RaidAttackEnabled()
+    -- Auto Complete must keep the raid attack loop enabled even if the game
+    -- temporarily streams out the Locations folder between island transitions.
+    if _G.RaidAutoComplete == true then return true end
     local islandIndex = GetActiveRaidIsland()
-    if not islandIndex then return false end
-    return _G.RaidAutoComplete == true
-        or (_G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5))
+    return _G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5)
 end
 
 task.spawn(function()
@@ -1598,97 +1626,516 @@ local function HasRaidChip()
     return false
 end
 
-local function LoadCheapestRaidFruit()
-    local commF = GetCommF()
-    if not commF then return false end
+local function EquipRaidPaymentFruit(tool)
+    if not tool or not tool:IsA("Tool") then return false end
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not (character and humanoid and humanoid.Health > 0) then return false end
+    if tool.Parent ~= character then
+        pcall(function() humanoid:EquipTool(tool) end)
+    end
+    local deadline = os.clock() + 2
+    repeat
+        if tool.Parent == character then return true end
+        task.wait(0.1)
+    until os.clock() >= deadline
+    return tool.Parent == character
+end
 
-    local ok, list = pcall(function() return commF:InvokeServer("GetFruits") end)
-    if not ok or type(list) ~= "table" then return false end
+-- Reads the player's stored-fruit inventory (not the general fruit shop list),
+-- then uses the shop catalogue only to look up each fruit's Beli value.
+local function NormalizeFruitName(name)
+    local value = string.lower(tostring(name or ""))
+    value = value:gsub("%s*fruit%s*$", "")
+    value = value:gsub("[^%w]", "")
+    if #value > 0 and #value % 2 == 0 then
+        local half = #value / 2
+        if value:sub(1, half) == value:sub(half + 1) then
+            value = value:sub(1, half)
+        end
+    end
+    return value
+end
 
-    local candidates = {}
-    for _, v in ipairs(list) do
-        if type(v) == "table" and type(v.Name) == "string"
-            and type(v.Price) == "number" and v.Price < RAID_FRUIT_MAX_PRICE then
-            local category = string.lower(tostring(v.Type or v.Category or v.Rarity or ""))
-            local isSkin = v.IsSkin == true or v.Skin == true
-                or string.find(category, "skin", 1, true) ~= nil
-                or string.find(string.lower(v.Name), "skin", 1, true) ~= nil
-            if not isSkin then
-                candidates[#candidates + 1] = { Name = v.Name, Price = v.Price }
+-- Fallback dealer prices are used only when the server's GetFruits catalogue
+-- does not contain a matching row. Values are Beli prices, not trade values.
+local RAID_FRUIT_FALLBACK_PRICES = {
+    rocket = 5000, spin = 7500, blade = 30000, spring = 60000,
+    bomb = 80000, smoke = 100000, spike = 180000, flame = 250000,
+    ice = 350000, sand = 420000, dark = 500000, eagle = 550000,
+    diamond = 600000, light = 650000, rubber = 750000,
+    ghost = 940000, magma = 960000,
+}
+
+local function FruitNamesMatch(a, b)
+    local na, nb = NormalizeFruitName(a), NormalizeFruitName(b)
+    return na ~= "" and nb ~= "" and (na == nb)
+end
+
+-- Snapshot existing physical fruit tools so an already-held fruit is NEVER
+-- mistaken for a newly un-stored fruit.
+local function SnapshotPhysicalFruitTools()
+    local snapshot = {}
+    local containers = { LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }
+    for _, cont in ipairs(containers) do
+        if cont then
+            for _, tool in ipairs(cont:GetChildren()) do
+                if tool:IsA("Tool") then
+                    snapshot[tool] = true
+                end
             end
         end
     end
-    table.sort(candidates, function(a, b) return a.Price < b.Price end)
-    if #candidates == 0 then return false end
+    return snapshot
+end
 
-    for _, cand in ipairs(candidates) do
-        local okLoad, loaded = pcall(function()
-            return commF:InvokeServer("LoadFruit", cand.Name)
-        end)
-        if okLoad and loaded == true then
-            task.wait(0.4)
-            WindUI:Notify({
-                Title = L("自动逃跑/袭击"),
-                Content = L("取出果实: 已取出 ") .. cand.Name,
-                Duration = 3
-            })
-            return true
+local function FindNewPhysicalFruitTool(expectedName, snapshot)
+    local containers = { LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }
+    local newFruitTools = {}
+    for _, cont in ipairs(containers) do
+        if cont then
+            for _, tool in ipairs(cont:GetChildren()) do
+                if tool:IsA("Tool") and not snapshot[tool] then
+                    local tooltip = string.lower(tostring(tool.ToolTip or ""))
+                    local toolName = tool.Name
+                    local originalName = tool:GetAttribute("OriginalName")
+                    local looksLikeFruit = tooltip:find("fruit", 1, true) ~= nil
+                        or string.lower(toolName):find("fruit", 1, true) ~= nil
+                        or (type(originalName) == "string" and originalName ~= "")
+                    if looksLikeFruit then
+                        newFruitTools[#newFruitTools + 1] = tool
+                        if FruitNamesMatch(toolName, expectedName)
+                            or (type(originalName) == "string" and FruitNamesMatch(originalName, expectedName)) then
+                            return tool
+                        end
+                    end
+                end
+            end
+        end
+    end
+    -- Some game versions rename the physical tool after loading. Because the
+    -- snapshot was taken immediately before LoadFruit, a single newly-added
+    -- fruit tool is still unambiguous.
+    if #newFruitTools == 1 then return newFruitTools[1] end
+    return nil
+end
+
+local function LoadCheapestRaidFruit()
+    local commF = GetCommF()
+    if not commF then
+        WindUI:Notify({ Title = "Raid Chip", Content = "CommF_ remote unavailable.", Duration = 5 })
+        return false
+    end
+
+    -- Some game versions currently return nil from getInventoryFruits.
+    -- In that case, use GetFruits only as a CATALOGUE of names/prices, then
+    -- ask LoadFruit for each candidate in ascending price order. The server
+    -- itself decides whether that fruit is actually stored on this account.
+    local storedOk, stored = pcall(function()
+        return commF:InvokeServer("getInventoryFruits")
+    end)
+
+    local priceByName = {}
+    local candidatesByName = {}
+
+    local function AddCandidate(name, price)
+        if type(name) ~= "string" or name == "" then return end
+        price = tonumber(price)
+        if not price or price >= RAID_FRUIT_MAX_PRICE then return end
+        local key = NormalizeFruitName(name)
+        if key == "" then return end
+        local current = candidatesByName[key]
+        if not current or price < current.Price then
+            candidatesByName[key] = { Name = name, Price = price }
         end
     end
 
-    WindUI:Notify({ Title = L("自动逃跑/袭击"), Content = L("取出果实: 取出失败"), Duration = 3 })
+    -- First choice: authoritative stored-inventory rows, if the endpoint
+    -- returns a table on this game server.
+    if storedOk and type(stored) == "table" then
+        for _, item in pairs(stored) do
+            if type(item) == "table" then
+                local name = item.Name or item.name or item.FruitName
+                local price = tonumber(item.Price or item.price)
+                if type(name) == "string" and name ~= "" then
+                    local normalized = NormalizeFruitName(name)
+                    price = price or RAID_FRUIT_FALLBACK_PRICES[normalized]
+                    AddCandidate(name, price)
+                end
+            end
+        end
+    end
+
+    -- Fallback: GetFruits is a public catalogue, NOT proof of ownership.
+    -- We never assume the player owns these rows; LoadFruit is tested one by
+    -- one and only a newly-created fruit Tool counts as success.
+    local catalogue
+    for _, args in ipairs({ { "GetFruits", false }, { "GetFruits" } }) do
+        local ok, result = pcall(function()
+            return commF:InvokeServer(unpack(args))
+        end)
+        if ok and type(result) == "table" and next(result) ~= nil then
+            catalogue = result
+            break
+        end
+    end
+
+    if type(catalogue) == "table" then
+        for _, item in pairs(catalogue) do
+            if type(item) == "table" and type(item.Name) == "string" then
+                local price = tonumber(item.Price)
+                if price then
+                    priceByName[NormalizeFruitName(item.Name)] = price
+                    AddCandidate(item.Name, price)
+                end
+            end
+        end
+    end
+
+    -- Keep a small price catalogue as a last resort if GetFruits is also
+    -- unavailable. These names are still validated by LoadFruit on the server.
+    local fallbackDisplayNames = {
+        rocket = "Rocket", spin = "Spin", blade = "Blade", spring = "Spring",
+        bomb = "Bomb", smoke = "Smoke", spike = "Spike", flame = "Flame",
+        ice = "Ice", sand = "Sand", dark = "Dark", eagle = "Eagle",
+        diamond = "Diamond", light = "Light", rubber = "Rubber",
+        ghost = "Ghost", magma = "Magma",
+    }
+    for key, price in pairs(RAID_FRUIT_FALLBACK_PRICES) do
+        AddCandidate(fallbackDisplayNames[key] or key, price)
+    end
+
+    local candidates = {}
+    for _, candidate in pairs(candidatesByName) do
+        candidates[#candidates + 1] = candidate
+    end
+    table.sort(candidates, function(a, b)
+        if a.Price == b.Price then return a.Name < b.Name end
+        return a.Price < b.Price
+    end)
+
+    if #candidates == 0 then
+        local why = (not storedOk and ("getInventoryFruits error: " .. tostring(stored)))
+            or (storedOk and type(stored) ~= "table" and ("getInventoryFruits returned " .. typeof(stored)))
+            or "no fruit candidates available"
+        WindUI:Notify({ Title = "Raid Chip", Content = why .. ". GetFruits catalogue was empty too.", Duration = 7 })
+        return false
+    end
+
+    local tried = 0
+    for _, candidate in ipairs(candidates) do
+        tried += 1
+        local beforeTools = SnapshotPhysicalFruitTools()
+        local okLoad, response = pcall(function()
+            return commF:InvokeServer("LoadFruit", candidate.Name)
+        end)
+
+        if not okLoad then
+            -- A transport error should not cause another request to be sent
+            -- immediately; wait briefly, then try the next catalogue name.
+            task.wait(0.25)
+        else
+            -- LoadFruit may return nil on some versions, so tool creation is
+            -- the decisive signal. Existing equipped/backpack tools are ignored.
+            local waitUntil = os.clock() + ((response == true) and 5 or 1.1)
+            repeat
+                local newTool = FindNewPhysicalFruitTool(candidate.Name, beforeTools)
+                if newTool then
+                    WindUI:Notify({
+                        Title = "Raid Chip",
+                        Content = "Unstored " .. candidate.Name .. " (" .. tostring(candidate.Price) .. ").",
+                        Duration = 4
+                    })
+                    return true, newTool
+                end
+                task.wait(0.15)
+            until os.clock() >= waitUntil
+
+            -- If the server explicitly accepted the request but no new Tool
+            -- appeared, stop rather than risk loading a second fruit blindly.
+            if response == true then
+                WindUI:Notify({
+                    Title = "Raid Unstore Diagnostic",
+                    Content = "LoadFruit accepted " .. candidate.Name .. ", but no new fruit Tool appeared. No other fruit was requested.",
+                    Duration = 7
+                })
+                return false
+            end
+            task.wait(0.12)
+        end
+    end
+
+    local sourceNote = (storedOk and type(stored) == "table")
+        and ("stored inventory had " .. tostring(#candidates) .. " candidates")
+        or "getInventoryFruits returned nil; tested the fruit catalogue"
+    WindUI:Notify({
+        Title = "Raid Unstore Diagnostic",
+        Content = "No LoadFruit candidate succeeded. " .. sourceNote .. ". Tried " .. tostring(tried) .. " names, from cheapest upward.",
+        Duration = 8
+    })
     return false
 end
 
+local raidChipRequestBusy = false
 local function EnsureRaidChip(allowUnstore)
     if HasRaidChip() then return true end
+    if raidChipRequestBusy then return false end
 
     local commF = GetCommF()
     if not commF then return false end
 
-    -- Unstore a stored fruit below 1,000,000 Beli only when the option is enabled.
-    if allowUnstore == nil then allowUnstore = true end -- keeps the legacy Auto Flee behavior
+    if allowUnstore == nil then allowUnstore = (_G.RaidAutoUnstoreBelow1m == true) end
+    local paymentFruit
     if allowUnstore then
-        pcall(LoadCheapestRaidFruit)
-        task.wait(0.35)
+        -- Always select from the STORED inventory. Never reuse a physical fruit
+        -- already held/equipped or sitting in the Backpack.
+        local loaded, loadedTool = false, nil
+        local okLoad = pcall(function()
+            loaded, loadedTool = LoadCheapestRaidFruit()
+        end)
+        if not okLoad or not loaded or not loadedTool then return false end
+        paymentFruit = loadedTool
+        -- Only the fresh tool produced by LoadFruit may be equipped for payment.
+        if not EquipRaidPaymentFruit(paymentFruit) then return false end
     end
 
-    -- The RaidsNpc Select call buys the selected chip when the player is eligible.
-    pcall(function() commF:InvokeServer("RaidsNpc", "Select", _G.RaidChip) end)
-    task.wait(0.35)
-    return HasRaidChip()
+    raidChipRequestBusy = true
+    local invokeOk, response = pcall(function()
+        return commF:InvokeServer("RaidsNpc", "Select", _G.RaidChip)
+    end)
+    local deadline = os.clock() + 3
+    repeat
+        if HasRaidChip() then
+            raidChipRequestBusy = false
+            return true
+        end
+        task.wait(0.15)
+    until os.clock() >= deadline
+    raidChipRequestBusy = false
+
+    if allowUnstore then
+        -- Never retry through the Beli path. If the fruit remains, keep it and
+        -- wait for the user/game interaction; if it was consumed, the next
+        -- scheduled pass may unstore exactly one next-cheapest fruit.
+        if paymentFruit and paymentFruit.Parent then
+            WindUI:Notify({
+                Title = "Raid Chip",
+                Content = "Fruit trade was not accepted; no Beli fallback was used.",
+                Duration = 4
+            })
+        end
+        return false
+    end
+    return invokeOk and HasRaidChip() or false
+end
+
+-- Find the raid activator by its object name instead of relying only on the
+-- old fixed CircleIsland path. The Second Sea raid room was moved in Update 29,
+-- so that legacy path may no longer exist on current maps.
+local function FindRaidActivator(root)
+    if not root then return nil, nil end
+
+    local candidates = {}
+    if root.Name == "RaidSummon2" or root.Name == "RaidSummon" or root.Name == "RaidSummonButton" then
+        candidates[#candidates + 1] = root
+    end
+    for _, obj in ipairs(root:GetDescendants()) do
+        if obj.Name == "RaidSummon2" or obj.Name == "RaidSummon" or obj.Name == "RaidSummonButton" then
+            candidates[#candidates + 1] = obj
+        end
+    end
+
+    -- Prefer the common current/legacy object name when multiple candidates exist.
+    table.sort(candidates, function(a, b)
+        local function rank(obj)
+            if obj.Name == "RaidSummon2" then return 1 end
+            if obj.Name == "RaidSummon" then return 2 end
+            return 3
+        end
+        return rank(a) < rank(b)
+    end)
+
+    for _, summon in ipairs(candidates) do
+        local button = summon:FindFirstChild("Button", true) or summon
+        local main = button:FindFirstChild("Main", true) or button
+        local detector = main:FindFirstChildWhichIsA("ClickDetector", true)
+            or summon:FindFirstChildWhichIsA("ClickDetector", true)
+        local prompt = main:FindFirstChildWhichIsA("ProximityPrompt", true)
+            or summon:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if detector or prompt then
+            return detector, prompt
+        end
+    end
+    return nil, nil
 end
 
 local function TriggerRaid()
     local map = Workspace:FindFirstChild("Map")
+    if not map then
+        local ok, loadedMap = pcall(function()
+            return Workspace:WaitForChild("Map", 4)
+        end)
+        if ok then map = loadedMap end
+    end
     if not map then return "nobutton" end
 
-    local holder, btn
+    -- Try likely sea-specific containers first, then scan the whole Map. This
+    -- handles the relocated Hot and Cold raid room as well as Castle on the Sea.
+    local preferredNames = {}
     if World3 then
-        holder = map:FindFirstChild("Boat Castle")
-        btn = holder and holder:FindFirstChild("RaidSummon2")
+        preferredNames = { "Boat Castle", "Castle on the Sea" }
     elseif World2 then
-        holder = map:FindFirstChild("CircleIsland")
-        btn = holder and holder:FindFirstChild("RaidSummon2")
+        preferredNames = { "Hot and Cold", "HotAndCold", "Laboratory", "Raid Room", "RaidRoom", "CircleIsland" }
+    else
+        preferredNames = { "Boat Castle", "Castle on the Sea", "Hot and Cold", "HotAndCold", "Laboratory", "Raid Room", "RaidRoom", "CircleIsland" }
     end
-    if not btn then return "nobutton" end
 
-    btn = btn:FindFirstChild("Button") or btn
-    btn = btn:FindFirstChild("Main") or btn
+    local roots, seen = {}, {}
+    for _, name in ipairs(preferredNames) do
+        local area = map:FindFirstChild(name, true)
+        if area and not seen[area] then
+            seen[area] = true
+            roots[#roots + 1] = area
+        end
+    end
+    if not seen[map] then
+        roots[#roots + 1] = map
+    end
 
-    local detector = btn:FindFirstChild("ClickDetector")
-    if detector and fireclickdetector then
-        pcall(fireclickdetector, detector)
+    local detector, prompt
+    for _, root in ipairs(roots) do
+        detector, prompt = FindRaidActivator(root)
+        if detector or prompt then break end
+    end
+
+    if not detector and not prompt then
+        -- Some map versions parent the interaction outside Workspace.Map.
+        detector, prompt = FindRaidActivator(Workspace)
+    end
+
+    if detector and type(fireclickdetector) == "function" then
+        local ok = pcall(fireclickdetector, detector)
+        if ok then return true end
+    end
+
+    if prompt and type(fireproximityprompt) == "function" then
+        local ok = pcall(fireproximityprompt, prompt)
+        if ok then return true end
+    end
+
+    if World1 and not World2 and not World3 then
+        return "wrongsea"
+    end
+    if (detector and type(fireclickdetector) ~= "function")
+        or (prompt and type(fireproximityprompt) ~= "function") then
+        return "noexecutor"
+    end
+    return "nobutton"
+end
+
+-- Auto-launch: while Auto Complete Raid is enabled, start a new raid whenever
+-- no raid is running and a Special Microchip is available. The separate
+-- Auto Buy Chip / Auto Unstore loop remains responsible for obtaining chips.
+local autoRaidLaunchThread = nil
+
+local function IsRaidCurrentlyActive()
+    -- The in-game raid timer is the clearest active-raid signal when it exists.
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    local mainGui = playerGui and playerGui:FindFirstChild("Main")
+    local timer = mainGui and mainGui:FindFirstChild("Timer")
+    if timer and timer:IsA("GuiObject") and timer.Visible then
         return true
     end
 
-    local prompt = btn:FindFirstChild("ProximityPrompt")
-    if prompt and fireproximityprompt then
-        pcall(fireproximityprompt, prompt)
-        return true
+    -- Island 1-5 are created in _WorldOrigin during a raid. Check all five,
+    -- not only the nearest island, so transitions between islands are covered.
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
+    if locations then
+        for index = 1, 5 do
+            if locations:FindFirstChild("Island " .. tostring(index)) then
+                return true
+            end
+        end
     end
 
     return false
+end
+
+local function StartAutoRaidLaunchLoop()
+    if autoRaidLaunchThread then
+        local ok, status = pcall(coroutine.status, autoRaidLaunchThread)
+        if ok and status ~= "dead" then return end
+    end
+
+    autoRaidLaunchThread = task.spawn(function()
+        local nextAttemptAt = 0
+        local warnedNoChipOption = false
+
+        while _G.RaidAutoComplete do
+            if IsRaidCurrentlyActive() then
+                -- A raid is underway. Do not click the summon button again.
+                nextAttemptAt = 0
+                warnedNoChipOption = false
+                task.wait(1)
+            elseif HasRaidChip() then
+                warnedNoChipOption = false
+                if os.clock() >= nextAttemptAt then
+                    -- Cooldown prevents repeated clicks while the raid instance
+                    -- and timer are still loading after the summon interaction.
+                    nextAttemptAt = os.clock() + 12
+                    local result = TriggerRaid()
+                    if result == true then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Raid launch requested. Waiting for the raid to start...",
+                            Duration = 4
+                        })
+                    elseif result == "nobutton" then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Raid button not found. Go to the raid room (Hot and Cold in Sea 2 or Castle on the Sea in Sea 3), then retry.",
+                            Duration = 7
+                        })
+                    elseif result == "wrongsea" then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Raids can only be started in Sea 2 or Sea 3.",
+                            Duration = 6
+                        })
+                    elseif result == "noexecutor" then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Your executor does not expose a ClickDetector/ProximityPrompt trigger.",
+                            Duration = 6
+                        })
+                    else
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Could not activate the raid summon button. Retrying shortly.",
+                            Duration = 5
+                        })
+                    end
+                end
+                task.wait(0.5)
+            else
+                -- Do not purchase or unstore here: the existing Auto Buy Chip
+                -- worker owns that process and preserves the working Fix 4 logic.
+                if not (_G.RaidAutoBuyChip == true or _G.RaidAutoUnstoreBelow1m == true)
+                    and not warnedNoChipOption then
+                    WindUI:Notify({
+                        Title = "Raid",
+                        Content = "Waiting for a Special Microchip. Enable Auto Buy Chip or obtain one first.",
+                        Duration = 6
+                    })
+                    warnedNoChipOption = true
+                end
+                task.wait(1)
+            end
+        end
+
+        autoRaidLaunchThread = nil
+    end)
 end
 
 local function GetRaidIslandCFrame(island)
@@ -1702,7 +2149,7 @@ local function GetRaidIslandCFrame(island)
     return part and part.CFrame or nil
 end
 
--- Auto Raid movement: smoothly hold the player above the nearest living raid NPC,
+-- Auto Raid movement: uses the original Nidal_Hub_Raid_AutoFlight BodyPosition/BodyGyro technique,
 -- wait for the attack loop to defeat it, then acquire the next NPC on the current island.
 local raidFarmThread = nil
 local raidFlightRoot = nil
@@ -1727,8 +2174,10 @@ local function EnsureRaidFlight(root)
         local bp = Instance.new("BodyPosition")
         bp.Name = "NidalRaidFlightPosition"
         bp.MaxForce = Vector3.new(1e9, 1e9, 1e9)
-        bp.P = 30000
-        bp.D = 1800
+        -- Lower responsiveness and cap velocity so movement between NPCs feels slower.
+        bp.P = 14000
+        bp.D = 2600
+        bp.MaxVelocity = 55
         bp.Position = root.Position
         bp.Parent = root
 
@@ -1748,28 +2197,64 @@ local function EnsureRaidFlight(root)
     return position, gyro
 end
 
-local function GetNearestRaidEnemy(root, islandCFrame)
+local function GetNearestRaidEnemy(root, fallbackIslandCFrame)
     local enemies = Workspace:FindFirstChild("Enemies")
-    if not (root and enemies and islandCFrame) then return nil end
+    if not (root and enemies) then return nil end
+
+    -- Build centers for every raid island currently streamed by the game.
+    -- This allows the same BodyPosition/BodyGyro flight to move between islands,
+    -- instead of getting stuck targeting only the last/highest island.
+    local raidCenters = {}
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
+    if locations then
+        for index = 1, 5 do
+            local island = locations:FindFirstChild("Island " .. tostring(index))
+            if island then
+                local cf
+                if island:IsA("BasePart") then
+                    cf = island.CFrame
+                elseif island:IsA("Model") then
+                    local ok, pivot = pcall(function() return island:GetPivot() end)
+                    if ok then cf = pivot end
+                end
+                if not cf then
+                    local part = island:FindFirstChildWhichIsA("BasePart", true)
+                    cf = part and part.CFrame or nil
+                end
+                if cf then raidCenters[#raidCenters + 1] = cf.Position end
+            end
+        end
+    end
+    if #raidCenters == 0 and fallbackIslandCFrame then
+        raidCenters[1] = fallbackIslandCFrame.Position
+    end
 
     local nearest, nearestDistance = nil, math.huge
-    for _, model in ipairs(enemies:GetChildren()) do
-        if model:IsA("Model") then
+    local seen = {}
+    for _, model in ipairs(enemies:GetDescendants()) do
+        if model:IsA("Model") and not seen[model] then
+            seen[model] = true
             local humanoid = model:FindFirstChildOfClass("Humanoid")
             local enemyRoot = model:FindFirstChild("HumanoidRootPart")
             if humanoid and humanoid.Health > 0 and enemyRoot and enemyRoot:IsA("BasePart") then
-                -- Search the raid area across neighboring islands so the character can
-                -- continue toward the next group after the current island is cleared.
-                local islandDistance = (enemyRoot.Position - islandCFrame.Position).Magnitude
+                local belongsToRaid = (#raidCenters == 0)
+                for _, center in ipairs(raidCenters) do
+                    if (enemyRoot.Position - center).Magnitude <= 700 then
+                        belongsToRaid = true
+                        break
+                    end
+                end
+
                 local playerDistance = (enemyRoot.Position - root.Position).Magnitude
-                if islandDistance <= 1800 and playerDistance <= 1800
-                    and playerDistance < nearestDistance then
+                if belongsToRaid and playerDistance < nearestDistance then
                     nearestDistance = playerDistance
                     nearest = { Model = model, Humanoid = humanoid, Root = enemyRoot }
                 end
             end
         end
     end
+
     return nearest
 end
 
@@ -1789,7 +2274,7 @@ local function StartRaidFarmLoop()
             local root = char and char:FindFirstChild("HumanoidRootPart")
             local islandCFrame = GetRaidIslandCFrame(island)
 
-            if root and islandCFrame and shouldMove then
+            if root and shouldMove then
                 local positionMover, gyroMover = EnsureRaidFlight(root)
                 if positionMover and gyroMover then
                     local target = GetNearestRaidEnemy(root, islandCFrame)
@@ -1808,12 +2293,14 @@ local function StartRaidFarmLoop()
                             local hoverPosition = target.Root.Position + Vector3.new(0, 26, 0)
                             positionMover.Position = hoverPosition
                             gyroMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
-                            task.wait(0.1)
-                        until tick() - targetStarted >= 4
+                            -- Update less frequently and keep a target for longer before rescanning.
+                            task.wait(0.18)
+                        until tick() - targetStarted >= 7
                     else
-                        -- No living NPC on the current island: hover near its center and keep scanning.
-                        positionMover.Position = islandCFrame.Position + Vector3.new(0, 55, 0)
-                        task.wait(0.25)
+                        -- Keep the character hovering while streamed NPCs/islands load.
+                        local hoverBase = islandCFrame and islandCFrame.Position or root.Position
+                        positionMover.Position = hoverBase + Vector3.new(0, 26, 0)
+                        task.wait(0.65)
                     end
                 else
                     task.wait(0.25)
@@ -1828,13 +2315,26 @@ local function StartRaidFarmLoop()
     end)
 end
 
+-- Watchdog: restart the movement worker after respawns or raid transitions.
+task.spawn(function()
+    while true do
+        if _G.RaidAutoComplete then
+            StartRaidFarmLoop()
+        end
+        task.wait(1)
+    end
+end)
+
 -- Keep buying chips separate from Auto Complete Raid. Auto Unstore only affects this path.
 task.spawn(function()
     while true do
-        if _G.RaidAutoBuyChip and not HasRaidChip() then
-            pcall(function() EnsureRaidChip(_G.RaidAutoUnstoreBelow1m == true) end)
-            -- Longer retry interval when unstore is enabled to avoid repeatedly consuming stored fruits.
-            task.wait(_G.RaidAutoUnstoreBelow1m and 30 or 10)
+        -- Auto Unstore implies Auto Buy Chip. This also survives a stale toggle
+        -- callback/config state where the visual switch is on but its global is false.
+        local autoUnstore = (_G.RaidAutoUnstoreBelow1m == true)
+        local autoBuy = (_G.RaidAutoBuyChip == true) or autoUnstore
+        if autoBuy and not HasRaidChip() then
+            EnsureRaidChip(autoUnstore)
+            task.wait(autoUnstore and 15 or 10)
         else
             task.wait(0.8)
         end
@@ -1936,23 +2436,42 @@ end)
 if _G.AutoFlee then StartAutoFlee() end
 
 -- Raid category matching the requested Raid Menu layout.
+-- Auto Unstore requires Auto Buy Chip, so keep both the UI and globals in sync.
+if _G.RaidAutoUnstoreBelow1m == true then
+    _G.RaidAutoBuyChip = true
+end
+local RaidAutoBuyChipToggle
+local RaidAutoUnstoreToggle
+
 RJR["Raid"]:Dropdown({
     Title = "Raid Chip",
     Values = { "Flame", "Ice", "Sand", "Dark", "Light", "Magma", "Quake", "Buddha", "Spider", "Phoenix", "Rumble", "Dough" },
     Value = ConfigGet("RaidChip") or "Flame",
     Callback = Bind("RaidChip")
 })
-CreateToggleWithHotkey(RJR["Raid"], {
+RaidAutoBuyChipToggle = CreateToggleWithHotkey(RJR["Raid"], {
     Title = "Auto Buy Chip",
     Value = ConfigGet("RaidAutoBuyChip"),
-    Callback = Bind("RaidAutoBuyChip")
+    Callback = function(v)
+        _G.RaidAutoBuyChip = v
+        if not v and _G.RaidAutoUnstoreBelow1m then
+            _G.RaidAutoUnstoreBelow1m = false
+            if RaidAutoUnstoreToggle then
+                pcall(function() RaidAutoUnstoreToggle:Set(false) end)
+            end
+        end
+        SaveConfiguration()
+    end
 }, "RaidAutoBuyChip")
 CreateToggleWithHotkey(RJR["Raid"], {
     Title = "Auto Complete Raid",
     Value = ConfigGet("RaidAutoComplete"),
     Callback = function(v)
         _G.RaidAutoComplete = v
-        if v then StartRaidFarmLoop() end
+        if v then
+            StartRaidFarmLoop()
+            StartAutoRaidLaunchLoop()
+        end
         SaveConfiguration()
     end
 }, "RaidAutoComplete")
@@ -1965,11 +2484,26 @@ CreateToggleWithHotkey(RJR["Raid"], {
         SaveConfiguration()
     end
 }, "RaidInstantKill45")
-CreateToggleWithHotkey(RJR["Raid"], {
+RaidAutoUnstoreToggle = CreateToggleWithHotkey(RJR["Raid"], {
     Title = "Auto Unstore Below 1m Fruit",
-    Description = "This will ignore fruit skins",
+    Description = "Uses the cheapest stored fruit below 1m for chip payment; skips skins.",
     Value = ConfigGet("RaidAutoUnstoreBelow1m"),
-    Callback = Bind("RaidAutoUnstoreBelow1m")
+    Callback = function(v)
+        _G.RaidAutoUnstoreBelow1m = v
+        if v then
+            -- Enabling this option automatically enables its required parent option.
+            _G.RaidAutoBuyChip = true
+            if RaidAutoBuyChipToggle then
+                pcall(function() RaidAutoBuyChipToggle:Set(true) end)
+            end
+            WindUI:Notify({
+                Title = "Raid",
+                Content = "Auto Unstore enabled. Auto Buy Chip is ON.",
+                Duration = 4
+            })
+        end
+        SaveConfiguration()
+    end
 }, "RaidAutoUnstoreBelow1m")
 CreateToggleWithHotkey(RJR["Raid"], {
     Title = "Auto Awaken",
@@ -1980,6 +2514,9 @@ CreateToggleWithHotkey(RJR["Raid"], {
 -- Reprendre automatiquement le farm si les options étaient activées dans la config.
 if _G.RaidAutoComplete or _G.RaidInstantKill45 then
     StartRaidFarmLoop()
+end
+if _G.RaidAutoComplete then
+    StartAutoRaidLaunchLoop()
 end
 
 CreateToggleWithHotkey(RJR[L("主要功能")], {
