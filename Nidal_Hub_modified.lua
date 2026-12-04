@@ -9,6 +9,64 @@ UIS = game:GetService("UserInputService")
 LocalPlayer = Players.LocalPlayer
 CONFIG_FILE = "RJR_NEW_C.json"
 
+-- Runtime owner: stop the previous optimized Nidal Hub instance before starting
+-- another one. Rejoin once when moving from an older untracked build to clear it.
+local RuntimeEnv = _G
+if typeof(getgenv) == "function" then
+    local ok, env = pcall(getgenv)
+    if ok and type(env) == "table" then RuntimeEnv = env end
+end
+local previousRuntime = RuntimeEnv.__NidalHubRuntime
+if type(previousRuntime) == "table" and type(previousRuntime.Stop) == "function" then
+    pcall(function() previousRuntime:Stop() end)
+end
+local rawTaskSpawn = task.spawn
+local Runtime = { Active = true, Threads = {}, Connections = {}, Cleanup = nil }
+function Runtime:Stop()
+    if not self.Active then return end
+    self.Active = false
+    for connection in pairs(self.Connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    table.clear(self.Connections)
+    for thread in pairs(self.Threads) do
+        pcall(function() task.cancel(thread) end)
+    end
+    table.clear(self.Threads)
+    if type(self.Cleanup) == "function" then pcall(self.Cleanup) end
+end
+RuntimeEnv.__NidalHubRuntime = Runtime
+local function RuntimeAlive()
+    return Runtime.Active and RuntimeEnv.__NidalHubRuntime == Runtime
+end
+local function SpawnTracked(callback, ...)
+    local args = table.pack(...)
+    local thread
+    local finished = false
+    thread = rawTaskSpawn(function()
+        local ok, err = pcall(function()
+            if RuntimeAlive() then
+                callback(table.unpack(args, 1, args.n))
+            end
+        end)
+        finished = true
+        if thread then Runtime.Threads[thread] = nil end
+        if not ok then warn("[Nidal Hub] Background task error: " .. tostring(err)) end
+    end)
+    if not finished then Runtime.Threads[thread] = true end
+    return thread
+end
+local function ConnectTracked(signal, callback)
+    local connection
+    connection = signal:Connect(function(...)
+        if RuntimeAlive() then
+            return callback(...)
+        end
+    end)
+    Runtime.Connections[connection] = true
+    return connection
+end
+
 local World1 = game.PlaceId == 2753915549 or game.PlaceId == 85211729168715
 local World2 = game.PlaceId == 4442272183 or game.PlaceId == 79091703265657
 local World3 = game.PlaceId == 7449423635 or game.PlaceId == 100117331123089
@@ -313,7 +371,7 @@ if type(_G.ToggleHotkeys) ~= "table" then
     _G.ToggleHotkeys = {}
 end
 
-task.spawn(function()
+SpawnTracked(function()
     local lastRaw = nil
     while task.wait(1) do
         if not ConfigReady then
@@ -797,6 +855,10 @@ end
 -- Petite signature visuelle dans la barre supérieure.
 Window:Tag({ Title = "NIDAL", Icon = "sparkles", Color = Color3.fromRGB(30, 211, 235) })
 
+Runtime.Cleanup = function()
+    pcall(function() if Window and Window.Destroy then Window:Destroy() end end)
+end
+
 local RJR = {
     [L("主要功能")] = Window:Tab({ Title = L("主要功能"), Icon = "zap" }),
     [L("杀戮光环")] = Window:Tab({ Title = L("杀戮光环"), Icon = "flame" }),
@@ -918,7 +980,7 @@ local function CreateToggleWithHotkey(host, options, hotkeyId)
     return toggle
 end
 
-UIS.InputBegan:Connect(function(input)
+ConnectTracked(UIS.InputBegan, function(input)
     if ActiveToggleHotkeyCapture then
         if input.UserInputType ~= Enum.UserInputType.Keyboard then
             return
@@ -999,7 +1061,7 @@ local function RaidAttackEnabled()
     return _G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5)
 end
 
-task.spawn(function()
+SpawnTracked(function()
     local folders = { ReplicatedStorage:FindFirstChild("Util"), ReplicatedStorage:FindFirstChild("Common"), ReplicatedStorage:FindFirstChild("Remotes"), ReplicatedStorage:FindFirstChild("Assets"), ReplicatedStorage:FindFirstChild("FX") }
     local function checkChild(child)
         if child:IsA("RemoteEvent") and child:GetAttribute("Id") then
@@ -1010,7 +1072,7 @@ task.spawn(function()
     for _, folder in ipairs(folders) do
         if folder then
             for _, child in ipairs(folder:GetChildren()) do checkChild(child) end
-            folder.ChildAdded:Connect(checkChild)
+            ConnectTracked(folder.ChildAdded, checkChild)
         end
     end
 end)
@@ -1043,31 +1105,34 @@ local function GetTargets()
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not root then return {} end
+
     local targets = {}
     local myPos = root.Position
     local seenTargets = {}
     local function collect(container, include, boneOnly)
         if not container or not include then return end
-        local candidates = {}
-        for _, child in ipairs(container:GetChildren()) do
-            if child:IsA("Model") then candidates[#candidates + 1] = child end
-        end
-        for _, descendant in ipairs(container:GetDescendants()) do
-            if descendant:IsA("Model") then candidates[#candidates + 1] = descendant end
-        end
-        for _, model in ipairs(candidates) do
-            if seenTargets[model] or model == char then continue end
+        -- Blox Fruits keeps active enemy models as direct children of these
+        -- containers. Avoid recursive scans of every body part/accessory.
+        for _, model in ipairs(container:GetChildren()) do
+            if not model:IsA("Model") or seenTargets[model] or model == char then
+                continue
+            end
             seenTargets[model] = true
             if boneOnly and not IsHauntedCastleEnemy(model) then continue end
-            local tRoot = model:FindFirstChild("HumanoidRootPart", true) or model.PrimaryPart
-            local tHum = model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true)
+            local tRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+            local tHum = model:FindFirstChildOfClass("Humanoid")
             if tRoot and tHum and tHum.Health > 0 then
                 if (tRoot.Position - myPos).Magnitude < M1_RANGE then
-                    table.insert(targets, { Model = model, Root = tRoot, Head = model:FindFirstChild("Head", true) or tRoot })
+                    table.insert(targets, {
+                        Model = model,
+                        Root = tRoot,
+                        Head = model:FindFirstChild("Head") or tRoot
+                    })
                 end
             end
         end
     end
+
     local boneOnly = _G.AutoBone == true and not (_G.FastAttackMobs == true or RaidAttackEnabled())
     local enemiesFolder = Workspace:FindFirstChild("Enemies")
     collect(enemiesFolder, _G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone, boneOnly)
@@ -1101,8 +1166,8 @@ local function PerformAttack(useEncryptedChannel)
         end)
     end
 end
-task.spawn(function()
-    while true do
+SpawnTracked(function()
+    while RuntimeAlive() do
         if not (_G.FastAttackMobs or _G.FastAttackPlayers or RaidAttackEnabled() or _G.AutoBone) then
             task.wait(0.3)
             continue
@@ -1110,7 +1175,7 @@ task.spawn(function()
         local startTime = tick()
         pcall(PerformAttack, _G.FastAttackMode ~= "模式1")
         local elapsed = tick() - startTime
-        task.wait(math.max(0.05 - elapsed, 0.001))
+        task.wait(math.max(0.075 - elapsed, 0.001))
     end
 end)
 RJR[L("杀戮光环")]:Dropdown(LDropdown({
@@ -1129,7 +1194,7 @@ CreateToggleWithHotkey(RJR[L("杀戮光环")], {
     Value = ConfigGet("FastAttackPlayers"),
     Callback = Bind("FastAttackPlayers")
 }, "FastAttackPlayers")
-task.spawn(function()
+SpawnTracked(function()
     local Players = game:GetService("Players")
     local RepStorage = game:GetService("ReplicatedStorage")
     local WS = workspace
@@ -1356,10 +1421,10 @@ task.spawn(function()
         return best
     end
 
-    task.spawn(function()
-        while not dragonReady do initDragon() task.wait(1) end
+    SpawnTracked(function()
+        while RuntimeAlive() and not dragonReady do initDragon() task.wait(1) end
         print("[Sea Events] Dragonstorm ready")
-        while true do
+        while RuntimeAlive() do
             if not (_G.GunM1Mobs or _G.GunM1Players) then task.wait(0.3) continue end
             task.wait()
             local char = player.Character
@@ -1427,7 +1492,7 @@ do
             if FruitAttackConnection then
                 task.cancel(FruitAttackConnection)
             end
-            FruitAttackConnection = task.spawn(function()
+            FruitAttackConnection = SpawnTracked(function()
                 while FruitAttack do
                     task.wait(0.1)
                     local fruit = GetPlayerFruit()
@@ -1492,8 +1557,8 @@ do
             VoidFruitM1Thread = nil
         end
         if not enabled then return end
-        VoidFruitM1Thread = task.spawn(function()
-            while _G.VoidFruitM1 do
+        VoidFruitM1Thread = SpawnTracked(function()
+            while RuntimeAlive() and _G.VoidFruitM1 do
                 task.wait(0.3)
                 local fruit = GetPlayerFruit()
                 local remote = fruit and fruit:FindFirstChild("LeftClickRemote")
@@ -1518,11 +1583,11 @@ do
     }, "VoidFruitM1")
 end
 local function startAutoHakiLoop()
-    task.spawn(function()
+    SpawnTracked(function()
         local ReplicatedStorage = game:GetService("ReplicatedStorage")
         local remotes = ReplicatedStorage:WaitForChild("Remotes", 5)
         local commF = remotes and remotes:WaitForChild("CommF_", 5)
-        while true do
+        while RuntimeAlive() do
             task.wait(2)
             if _G.AutoHaki and commF then
                 local Character = LocalPlayer.Character
@@ -1559,8 +1624,8 @@ local function TurnOnV3()
 end
 
 local function handleAbility(abilityType)
-    task.spawn(function()
-        while true do
+    SpawnTracked(function()
+        while RuntimeAlive() do
             if _G["Auto"..abilityType] then
                 if abilityType == "V4" then
                     pcall(TurnOnV4)
@@ -1603,8 +1668,8 @@ do
     end
 
     local lastKenAt = 0
-    task.spawn(function()
-        while true do
+    SpawnTracked(function()
+        while RuntimeAlive() do
             task.wait(1)
             if _G.AutoKen and tick() - lastKenAt >= 2 then
                 pcall(function()
@@ -2100,11 +2165,11 @@ local function StartAutoRaidLaunchLoop()
         if ok and status ~= "dead" then return end
     end
 
-    autoRaidLaunchThread = task.spawn(function()
+    autoRaidLaunchThread = SpawnTracked(function()
         local nextAttemptAt = 0
         local warnedNoChipOption = false
 
-        while _G.RaidAutoComplete do
+        while RuntimeAlive() and _G.RaidAutoComplete do
             if IsRaidCurrentlyActive() then
                 -- A raid is underway. Do not click the summon button or prepare another chip.
                 raidChipHoldUntil = 0
@@ -2240,7 +2305,7 @@ local function CharacterNoclipBind(char)
     for _, descendant in ipairs(char:GetDescendants()) do
         CharacterNoclipApply(descendant)
     end
-    CharacterNoclipManager.descendantConn = char.DescendantAdded:Connect(CharacterNoclipApply)
+    CharacterNoclipManager.descendantConn = ConnectTracked(char.DescendantAdded, CharacterNoclipApply)
 end
 
 local function CharacterNoclipEnforce()
@@ -2265,9 +2330,9 @@ local function CharacterNoclipStartMonitor()
     CharacterNoclipBind(LocalPlayer.Character)
     local ok, connection = pcall(function()
         if RunService.PreSimulation then
-            return RunService.PreSimulation:Connect(CharacterNoclipEnforce)
+            return ConnectTracked(RunService.PreSimulation, CharacterNoclipEnforce)
         end
-        return RunService.Stepped:Connect(CharacterNoclipEnforce)
+        return ConnectTracked(RunService.Stepped, CharacterNoclipEnforce)
     end)
     if ok then
         CharacterNoclipManager.simulationConn = connection
@@ -2275,7 +2340,7 @@ local function CharacterNoclipStartMonitor()
         warn("[Nidal Hub] Could not start character noclip monitor: " .. tostring(connection))
     end
 
-    CharacterNoclipManager.characterConn = LocalPlayer.CharacterAdded:Connect(function(char)
+    CharacterNoclipManager.characterConn = ConnectTracked(LocalPlayer.CharacterAdded, function(char)
         if CharacterNoclipIsActive() then
             CharacterNoclipBind(char)
         end
@@ -2451,9 +2516,6 @@ local function GetNearestRaidEnemy(root)
             containers[#containers + 1] = container
         end
     end
-
-    -- In the raid instance, the combat NPCs are placed in Workspace.Enemies.
-    -- Include nested models as well as direct children because the raid map can stream folders.
     addContainer(Workspace:FindFirstChild("Enemies"))
     addContainer(Workspace:FindFirstChild("RaidEnemies"))
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
@@ -2465,21 +2527,11 @@ local function GetNearestRaidEnemy(root)
     local nearest, nearestDistance = nil, math.huge
     local seenModels = {}
     for _, container in ipairs(containers) do
-        local candidates = container:GetChildren()
-        for _, descendant in ipairs(container:GetDescendants()) do
-            if descendant:IsA("Model") then
-                candidates[#candidates + 1] = descendant
-            end
-        end
-
-        for _, model in ipairs(candidates) do
+        for _, model in ipairs(container:GetChildren()) do
             if model:IsA("Model") and not seenModels[model] then
                 seenModels[model] = true
                 local humanoid = model:FindFirstChildOfClass("Humanoid")
-                    or model:FindFirstChildWhichIsA("Humanoid", true)
-                local enemyRoot = model:FindFirstChild("HumanoidRootPart", true)
-                    or model.PrimaryPart
-                    or model:FindFirstChildWhichIsA("BasePart", true)
+                local enemyRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
                 if humanoid and humanoid.Health > 0 and enemyRoot and enemyRoot:IsA("BasePart") then
                     local distance = (enemyRoot.Position - root.Position).Magnitude
                     if distance <= 6000 and distance < nearestDistance then
@@ -2495,38 +2547,22 @@ end
 
 -- Search only the hostile NPCs that belong to Haunted Castle.
 local function GetHauntedCastleEnemies()
-    local containers, seenContainers = {}, {}
-    local function add(container)
-        if container and not seenContainers[container] then
-            seenContainers[container] = true
-            containers[#containers + 1] = container
-        end
-    end
-    -- Hostile castle mobs live in the Enemies containers. Avoid Workspace.NPCs:
-    -- that folder can also contain friendly vendors/quest NPCs with similar names.
-    add(Workspace:FindFirstChild("Enemies"))
+    local containers = {}
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if enemies then containers[#containers + 1] = enemies end
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
-    if worldOrigin then add(worldOrigin:FindFirstChild("Enemies")) end
+    local worldEnemies = worldOrigin and worldOrigin:FindFirstChild("Enemies")
+    if worldEnemies and worldEnemies ~= enemies then containers[#containers + 1] = worldEnemies end
 
     local result, seenModels = {}, {}
     for _, container in ipairs(containers) do
-        local candidates = {}
-        for _, child in ipairs(container:GetChildren()) do
-            if child:IsA("Model") then candidates[#candidates + 1] = child end
-        end
-        for _, descendant in ipairs(container:GetDescendants()) do
-            if descendant:IsA("Model") then candidates[#candidates + 1] = descendant end
-        end
-        for _, candidate in ipairs(candidates) do
-            if not seenModels[candidate] and IsHauntedCastleEnemy(candidate) then
+        for _, candidate in ipairs(container:GetChildren()) do
+            if candidate:IsA("Model") and not seenModels[candidate] and IsHauntedCastleEnemy(candidate) then
                 seenModels[candidate] = true
                 local hum = candidate:FindFirstChildOfClass("Humanoid")
-                    or candidate:FindFirstChildWhichIsA("Humanoid", true)
-                local root = candidate:FindFirstChild("HumanoidRootPart", true)
-                    or candidate.PrimaryPart
-                    or candidate:FindFirstChildWhichIsA("BasePart", true)
-                if hum and hum.Health > 0 and root and root:IsA("BasePart") then
-                    result[#result + 1] = { Model = candidate, Humanoid = hum, Root = root }
+                local mobRoot = candidate:FindFirstChild("HumanoidRootPart") or candidate.PrimaryPart
+                if hum and hum.Health > 0 and mobRoot and mobRoot:IsA("BasePart") then
+                    result[#result + 1] = { Model = candidate, Humanoid = hum, Root = mobRoot }
                 end
             end
         end
@@ -2553,8 +2589,8 @@ local function StartAutoBoneLoop()
         local ok, status = pcall(coroutine.status, BoneFarmThread)
         if ok and status ~= "dead" then return end
     end
-    BoneFarmThread = task.spawn(function()
-        while _G.AutoBone do
+    BoneFarmThread = SpawnTracked(function()
+        while RuntimeAlive() and _G.AutoBone do
             if not World3 then
                 RaidNotifyLimited("bone-third-sea", "Auto Bone fonctionne uniquement dans la Third Sea, au Château hanté.", 12)
                 task.wait(2)
@@ -2586,7 +2622,7 @@ local function StartAutoBoneLoop()
                             RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté. Attente du respawn.", 12)
                         end
                     end
-                    task.wait(0.08)
+                    task.wait(0.16)
                 end
             end
         end
@@ -2606,12 +2642,12 @@ local function StartRaidFarmLoop()
         if ok and status ~= "dead" then return end
     end
 
-    raidFarmThread = task.spawn(function()
+    raidFarmThread = SpawnTracked(function()
         local lastTargetName = nil
         local lastIslandIndex = nil
         local raidProgressIndex = 0
 
-        while _G.RaidAutoComplete or _G.RaidInstantKill45 do
+        while RuntimeAlive() and (_G.RaidAutoComplete or _G.RaidInstantKill45) do
             local stepOk, stepError = pcall(function()
                 local char = LocalPlayer.Character
                 local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -2679,7 +2715,7 @@ local function StartRaidFarmLoop()
                     -- reacquires the next living NPC automatically.
                     positionMover.Position = target.Root.Position + Vector3.new(0, 24, 0)
                     orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
-                    task.wait(0.06)
+                    task.wait(0.10)
                 else
                     lastTargetName = nil
 
@@ -2722,8 +2758,8 @@ local function StartRaidFarmLoop()
 end
 
 -- Watchdog: restart the movement worker after respawns or raid transitions.
-task.spawn(function()
-    while true do
+SpawnTracked(function()
+    while RuntimeAlive() do
         if _G.RaidAutoComplete then
             StartRaidFarmLoop()
         end
@@ -2732,8 +2768,8 @@ task.spawn(function()
 end)
 
 -- Keep buying chips separate from Auto Complete Raid. Auto Unstore only affects this path.
-task.spawn(function()
-    while true do
+SpawnTracked(function()
+    while RuntimeAlive() do
         -- Auto Unstore implies Auto Buy Chip. This also survives a stale toggle
         -- callback/config state where the visual switch is on but its global is false.
         local autoUnstore = (_G.RaidAutoUnstoreBelow1m == true)
@@ -2754,8 +2790,8 @@ task.spawn(function()
 end)
 
 -- Auto-awaken uses the game's Awakener remote at a restrained interval.
-task.spawn(function()
-    while true do
+SpawnTracked(function()
+    while RuntimeAlive() do
         task.wait(2)
         if _G.RaidAutoAwaken then
             local commF = GetCommF()
@@ -2780,10 +2816,10 @@ end
 local function StartAutoFlee()
     if AutoFleeLoopAlive() then return end
 
-    fleeConnection = task.spawn(function()
+    fleeConnection = SpawnTracked(function()
         pcall(EnsureRaidChip)
 
-        while _G.AutoFlee do
+        while RuntimeAlive() and _G.AutoFlee do
             task.wait(0.2)
             pcall(function()
                 if not _G.AutoFlee then return end
@@ -2807,7 +2843,7 @@ local function StartAutoFlee()
                         if result == true then
                             raidChipHoldUntil = os.clock() + 40
                             WindUI:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 召唤袭击"), Duration = 3 })
-                            task.spawn(function()
+                            SpawnTracked(function()
                                 task.wait(8)
                                 if _G.AutoFlee then
                                     pcall(EnsureRaidChip)
@@ -2839,7 +2875,7 @@ local function StopAutoFlee()
     fleeTriggered = false
 end
 
-LocalPlayer.CharacterAdded:Connect(function()
+ConnectTracked(LocalPlayer.CharacterAdded, function()
     if _G.AutoFlee then
         task.wait(0.5)
         pcall(StartAutoFlee)
@@ -2962,9 +2998,9 @@ do
             if ok and status ~= "dead" then return end
         end
 
-        autoRandomBoneThread = task.spawn(function()
+        autoRandomBoneThread = SpawnTracked(function()
             local nextAttemptAt = 0
-            while _G.AutoRandomBone do
+            while RuntimeAlive() and _G.AutoRandomBone do
                 if not World3 then
                     RaidNotifyLimited("auto-random-bone-third-sea", "Auto Random Bone : rends-toi dans la Third Sea, au Château hanté.", 15)
                     task.wait(5)
@@ -3090,7 +3126,7 @@ RJR[L("主要功能")]:Slider({
     Callback = Bind("AutoFleeHP")
 })
 local LastSkillPressed = "Z"
-UIS.InputBegan:Connect(function(input)
+ConnectTracked(UIS.InputBegan, function(input)
     if UIS:GetFocusedTextBox() then return end
     if input.KeyCode == Enum.KeyCode.Z then
         LastSkillPressed = "Z"
@@ -3170,13 +3206,13 @@ local function StartTranslateAccel()
             translateWalkSpeedConn:Disconnect()
             translateWalkSpeedConn = nil
         end
-        translateWalkSpeedConn = humanoid:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+        translateWalkSpeedConn = ConnectTracked(humanoid:GetPropertyChangedSignal("WalkSpeed"), function()
             if _G.translateAccel and humanoid.Health > 0 then
                 humanoid.WalkSpeed = math.clamp(_G.translateSpeed, 1, 2000)
             end
         end)
     end
-    translateConnection = LocalPlayer.CharacterAdded:Connect(bind)
+    translateConnection = ConnectTracked(LocalPlayer.CharacterAdded, bind)
     if LocalPlayer.Character then
         bind(LocalPlayer.Character)
     end
@@ -3211,14 +3247,14 @@ local function bindHumanoid(humanoid)
         stateConn = nil
     end
     local prop = humanoid.UseJumpPower and "JumpPower" or "JumpHeight"
-    stateConn = humanoid:GetPropertyChangedSignal(prop):Connect(function()
+    stateConn = ConnectTracked(humanoid:GetPropertyChangedSignal(prop), function()
         if _G.jumpEnabled then
             updateJumpPower(humanoid)
         end
     end)
     updateJumpPower(humanoid)
 end
-LocalPlayer.CharacterAdded:Connect(function(character)
+ConnectTracked(LocalPlayer.CharacterAdded, function(character)
     local humanoid = character:WaitForChild("Humanoid", 5)
     if humanoid then
         bindHumanoid(humanoid)
@@ -3344,7 +3380,7 @@ local function createESP(player)
     avatar.ScaleType = Enum.ScaleType.Crop
     avatar.Visible = false
     avatar.Parent = billboard
-    task.spawn(function()
+    SpawnTracked(function()
         pcall(function()
             local url = "https://www.roblox.com/headshot-thumbnail/image?userId=" .. player.UserId .. "&width=420&height=420&format=png"
             pcall(function()
@@ -3377,7 +3413,7 @@ local function createESP(player)
     }
 end
 local lastESPUpdate = 0
-local ESP_UPDATE_INTERVAL = 0.1
+local ESP_UPDATE_INTERVAL = 0.2
 local playerCache = {}
 local function getPlayerData(player)
     if not playerCache[player] then
@@ -3600,7 +3636,7 @@ function EnableESP()
     for _, player in ipairs(Players:GetPlayers()) do
         createESP(player)
     end
-    espUpdateConnection = task.spawn(function()
+    espUpdateConnection = SpawnTracked(function()
         while ESPRunning do
             pcall(updateESP)
             task.wait(ESP_UPDATE_INTERVAL)
@@ -3617,12 +3653,12 @@ function DisableESP()
 end
 if not _G.ESP_Initialized then
     _G.ESP_Initialized = true
-    Players.PlayerRemoving:Connect(function(player)
+    ConnectTracked(Players.PlayerRemoving, function(player)
         removeESP(player)
         playerCache[player] = nil
     end)
 end
-task.spawn(function()
+SpawnTracked(function()
     task.wait(1)
     if _G.ESPEnabled then
         EnableESP()
@@ -3787,12 +3823,12 @@ function Skyjump.DoJump()
         end
     end)
 end
-UIS.JumpRequest:Connect(Skyjump.DoJump)
+ConnectTracked(UIS.JumpRequest, Skyjump.DoJump)
 function Skyjump.StartLoop()
     if Skyjump.running then return end
     Skyjump.running = true
-    task.spawn(function()
-        while _G.InfiniteJump do
+    SpawnTracked(function()
+        while RuntimeAlive() and _G.InfiniteJump do
             pcall(Skyjump.Reset, LocalPlayer.Character)
             task.wait(0.1)
         end
@@ -3800,7 +3836,7 @@ function Skyjump.StartLoop()
     end)
 end
 if _G.InfiniteJump then Skyjump.StartLoop() end
-LocalPlayer.CharacterAdded:Connect(function()
+ConnectTracked(LocalPlayer.CharacterAdded, function()
     if _G.InfiniteJump then
         task.wait(1)
         Skyjump.StartLoop()
@@ -3896,7 +3932,7 @@ end
 function BoatNoclip.Start()
     BoatNoclip.gen = BoatNoclip.gen + 1
     local gen = BoatNoclip.gen
-    task.spawn(function()
+    SpawnTracked(function()
         while BoatNoclip.gen == gen do
             pcall(BoatNoclipTick)
             task.wait(0.1)
@@ -4043,7 +4079,8 @@ do
         if FlyLoopConn then return end
         local controls = FlyGetControls()
         if not controls then return end
-        FlyLoopConn = RunService.RenderStepped:Connect(function()
+        FlyLoopConn = ConnectTracked(RunService.RenderStepped, function()
+    if not RuntimeAlive() then return end
             if not FlyOn or not flyRoot or not flyLv or not flyAo or not workspace.CurrentCamera then
                 return
             end
@@ -4262,7 +4299,7 @@ do
         local function startHold(delta)
             FlyStopHold()
             FlySetSpeed(flySpeed + delta)
-            FlyHoldConn = RunService.Heartbeat:Connect(function()
+            FlyHoldConn = ConnectTracked(RunService.Heartbeat, function()
                 FlySetSpeed(flySpeed + delta)
             end)
         end
@@ -4332,7 +4369,7 @@ do
         FlyDestroyPanel()
     end
 
-    LocalPlayer.CharacterAdded:Connect(function()
+    ConnectTracked(LocalPlayer.CharacterAdded, function()
         task.wait(0.15)
         flyCharacter = LocalPlayer.Character
         flyHumanoid = flyCharacter and flyCharacter:FindFirstChildOfClass("Humanoid")
@@ -4487,12 +4524,12 @@ local function ApplyCameraZoom()
     end
 end
 
-LocalPlayer.CharacterAdded:Connect(function()
+ConnectTracked(LocalPlayer.CharacterAdded, function()
     task.wait(1)
     ApplyCameraZoom()
 end)
 
-task.spawn(function()
+SpawnTracked(function()
     task.wait(0.5)
     ApplyCameraZoom()
 end)
@@ -4501,7 +4538,7 @@ local DodgeNoCooldownRunning = false
 local function DodgeNoCooldown()
     if _G.DodgeNoCooldown and not DodgeNoCooldownRunning then
         DodgeNoCooldownRunning = true
-        task.spawn(function()
+        SpawnTracked(function()
             if not getgc or not getupvalues or not setupvalue then DodgeNoCooldownRunning = false; return end
 
             for i,v in next, getgc() do
@@ -4510,7 +4547,7 @@ local function DodgeNoCooldown()
                     if typeof(v) == "function" and getfenv(v).script == char.Dodge then
                         for i2,v2 in next, getupvalues(v) do
                             if tostring(v2) == "0.4" then
-                                task.spawn(function()
+                                SpawnTracked(function()
                                     repeat
                                         setupvalue(v,i2,0)
                                         task.wait(0.1)
@@ -4528,7 +4565,7 @@ end
 
 if _G.DodgeNoCooldown then DodgeNoCooldown() end
 
-LocalPlayer.CharacterAdded:Connect(function()
+ConnectTracked(LocalPlayer.CharacterAdded, function()
     if _G.DodgeNoCooldown then
         task.wait(1)
         DodgeNoCooldown()
@@ -4539,8 +4576,8 @@ local DashConnection = nil
 local function ManageDashLength()
     if _G.DashLengthEnabled then
         if DashConnection then task.cancel(DashConnection) end
-        DashConnection = task.spawn(function()
-            while _G.DashLengthEnabled do
+        DashConnection = SpawnTracked(function()
+            while RuntimeAlive() and _G.DashLengthEnabled do
                 task.wait(0.1)
                 local character = LocalPlayer.Character
                 if character then
@@ -4589,7 +4626,7 @@ end
 
 local function StartRemoveLava()
     -- 分帧扫描, 避免一次性遍历整个 Workspace 卡住加载
-    task.spawn(function()
+    SpawnTracked(function()
         for _, root in ipairs({ Workspace, ReplicatedStorage }) do
             local ok, list = pcall(function() return root:GetDescendants() end)
             if ok then
@@ -4629,8 +4666,9 @@ if _G.RemoveFog then DoRemoveFog() end
 local walkOnWaterConn = nil
 local function StartWalkOnWater()
     if walkOnWaterConn then return end
-    walkOnWaterConn = task.spawn(function()
-        while task.wait(0.2) do
+    walkOnWaterConn = SpawnTracked(function()
+        while RuntimeAlive() do
+            task.wait(0.2)
             if not _G.WalkOnWater then break end
             pcall(function()
                 local waterBase = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("WaterBase-Plane")
@@ -4669,8 +4707,8 @@ end
 local function StartRemoveWater()
     if waterRemoverConn then return end
     WaterRemoveTick()
-    waterRemoverConn = task.spawn(function()
-        while _G.RemoveWater do
+    waterRemoverConn = SpawnTracked(function()
+        while RuntimeAlive() and _G.RemoveWater do
             task.wait(5)
             if not _G.RemoveWater then break end
             WaterRemoveTick()
@@ -4719,7 +4757,7 @@ end
 
 local function StartClickJump()
     if clickJumpConn then return end
-    clickJumpConn = UIS.InputBegan:Connect(function(input, gameProcessed)
+    clickJumpConn = ConnectTracked(UIS.InputBegan, function(input, gameProcessed)
         if gameProcessed then return end
         if not _G.ClickJump then return end
         if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
@@ -4743,8 +4781,8 @@ do
 local BRING_RANGE = 400          -- 以自己为中心, 多远内的怪会被拉
 local BRING_FEET_OFFSET = 20     -- 拉到 HRP 下方多少格 (自己脚下)
 local BRING_MAX_ACTIVE = 8       -- 同时最多拉几只
-local BRING_NEW_PER_SCAN = 4     -- 每次扫描最多新加几只
-local BRING_SCAN_INTERVAL = 0.25
+local BRING_NEW_PER_SCAN = 2     -- 每次扫描最多新加几只
+local BRING_SCAN_INTERVAL = 0.35
 
 local BringJobs = {}
 local bringRunning = false
@@ -4778,7 +4816,7 @@ local function BringStart(mob)
     if not root or not hum then return end
     local job = { Done = false, ExpireAt = tick() + 60 }
     BringJobs[mob] = job
-    task.spawn(function()
+    SpawnTracked(function()
         local bodyPos = root:FindFirstChild("BringBodyPos")
         if not bodyPos then
             bodyPos = Instance.new("BodyPosition")
@@ -4789,35 +4827,45 @@ local function BringStart(mob)
             bodyPos.Position = root.Position
             bodyPos.Parent = root
         end
+        local previousWalkSpeed, previousJumpPower = hum.WalkSpeed, hum.JumpPower
+        local savedCollisions = {}
+        for _, part in ipairs(mob:GetDescendants()) do
+            if part:IsA("BasePart") then
+                savedCollisions[part] = part.CanCollide
+                if part.CanCollide then part.CanCollide = false end
+            end
+        end
         pcall(function() hum.WalkSpeed = 0 end)
         pcall(function() hum.JumpPower = 0 end)
         local failCount = 0
-        while _G.BringMobs and not job.Done and mob.Parent and root.Parent and hum.Health > 0
+        local lastDestination = nil
+        while RuntimeAlive() and _G.BringMobs and not job.Done and mob.Parent and root.Parent and hum.Health > 0
             and tick() < job.ExpireAt do
             local feet = GetFeetPosition()
             if feet and (root.Position - feet).Magnitude <= BRING_RANGE + 100 then
-                for _, part in ipairs(mob:GetChildren()) do
-                    if part:IsA("BasePart") then part.CanCollide = false end
-                end
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.AssemblyAngularVelocity = Vector3.zero
-                bodyPos.Position = feet
-                if (root.Position - feet).Magnitude > 1 then
-                    root.CFrame = CFrame.new(feet)
+                -- Let the mover handle the physical travel. Do not hard-teleport
+                -- every 0.04s; that causes physics/network churn and stuttering.
+                if not lastDestination or (feet - lastDestination).Magnitude >= 0.75 then
+                    bodyPos.Position = feet
+                    lastDestination = feet
                 end
                 failCount = 0
             else
                 failCount = failCount + 1
             end
             if failCount > 15 then break end
-            task.wait(0.04)
+            task.wait(0.12)
         end
         job.Done = true
         if BringJobs[mob] == job then BringJobs[mob] = nil end
         pcall(function()
             if bodyPos and bodyPos.Parent then bodyPos:Destroy() end
-            for _, part in ipairs(mob:GetChildren()) do
-                if part:IsA("BasePart") then part.CanCollide = true end
+            if hum and hum.Parent then
+                hum.WalkSpeed = previousWalkSpeed
+                hum.JumpPower = previousJumpPower
+            end
+            for part, previous in pairs(savedCollisions) do
+                if part and part.Parent then part.CanCollide = previous end
             end
         end)
     end)
@@ -4879,8 +4927,8 @@ StartBringMobs = function()
     bringRunning = true
     bringGen = bringGen + 1
     local myGen = bringGen
-    task.spawn(function()
-        while bringGen == myGen and _G.BringMobs do
+    SpawnTracked(function()
+        while RuntimeAlive() and bringGen == myGen and _G.BringMobs do
             pcall(BringScan)
             task.wait(BRING_SCAN_INTERVAL)
         end
@@ -5274,7 +5322,7 @@ local function LegacyServerHop()
     local FakeScroll = PlayerGui.ServerBrowser.Frame.FakeScroll
     local Inside = FakeScroll.Inside
 
-    task.spawn(function()
+    SpawnTracked(function()
         while getgenv().IsServerHopping do
             ScrollingFrame.CanvasPosition = Vector2.new(0, math.random(100, 7000))
             task.wait(0.3)
@@ -5384,7 +5432,7 @@ RJR[L("服务器")]:Button({
             Duration = 10
         })
 
-        task.spawn(function()
+        SpawnTracked(function()
             local servers = GetServerList()
             local total = 0
             if type(servers) == "table" then
@@ -5571,8 +5619,8 @@ local function topos(Pos, Speed)
     )
 
     local isActive = true
-    task.spawn(function()
-        while isActive and ActiveTween and ActiveTween.PlaybackState == Enum.PlaybackState.Playing do
+    SpawnTracked(function()
+        while RuntimeAlive() and isActive and ActiveTween and ActiveTween.PlaybackState == Enum.PlaybackState.Playing do
             SetNoCollide()
             task.wait(0.001)
         end
@@ -5661,7 +5709,7 @@ CreateToggleWithHotkey(RJR[L("传送")], {
             _G.SpectatePlys = false
             return
         end
-        task.spawn(function()
+        SpawnTracked(function()
             local Camera = workspace.CurrentCamera
             repeat
                 task.wait(0.1)
@@ -5706,7 +5754,7 @@ CreateToggleWithHotkey(RJR[L("传送")], {
                 Duration = 2
             })
 
-            TeleportPlyConnection = RunService.Stepped:Connect(function()
+            TeleportPlyConnection = ConnectTracked(RunService.Stepped, function()
                 if not _G.TeleportPly then
                     if TeleportPlyConnection then
                         TeleportPlyConnection:Disconnect()
@@ -5760,7 +5808,7 @@ end
 local function ChaseStart(mode)
     ChaseStop()
     ChaseActive = mode
-    ChaseConn = RunService.Stepped:Connect(function()
+    ChaseConn = ConnectTracked(RunService.Stepped, function()
         if not ChaseActive then return end
         local myChar = LocalPlayer.Character
         local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
@@ -5948,7 +5996,7 @@ RJR[L("设置")]:Button({
 -- Keep the Silent Aim, lock-hotkey and final settings UI in a separate
 -- function prototype. The main chunk already contains many feature locals;
 -- this avoids Luau's 200-local-register limit without changing feature logic.
-task.spawn(function()
+SpawnTracked(function()
 local c = Drawing.new("Circle")
 c.Visible = false
 c.Color = Color3.fromRGB(255, 0, 0)
@@ -5968,7 +6016,7 @@ Line.Transparency = 1
 Line.Visible = false
 
 local Camera = workspace.CurrentCamera
-workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+ConnectTracked(workspace:GetPropertyChangedSignal("CurrentCamera"), function()
     Camera = workspace.CurrentCamera or Camera
 end)
 
@@ -5990,7 +6038,8 @@ local function GetAimOrigin()
     return p
 end
 
-RunService.RenderStepped:Connect(function()
+ConnectTracked(RunService.RenderStepped, function()
+    if not RuntimeAlive() then return end
     if c.Visible then
         c.Position = GetAimOrigin()
     end
@@ -6212,7 +6261,7 @@ local SKILL_KEYS = {
     [Enum.KeyCode.V] = true, [Enum.KeyCode.F] = true,
 }
 local lastAction, heldSkills = nil, {}
-UIS.InputBegan:Connect(function(input)
+ConnectTracked(UIS.InputBegan, function(input)
     if UIS:GetFocusedTextBox() then return end
     if SKILL_KEYS[input.KeyCode] then
         heldSkills[input.KeyCode] = true
@@ -6222,10 +6271,10 @@ UIS.InputBegan:Connect(function(input)
         lastAction = "m1r"
     end
 end)
-UIS.InputEnded:Connect(function(input)
+ConnectTracked(UIS.InputEnded, function(input)
     heldSkills[input.KeyCode] = nil
 end)
-UIS.WindowFocusReleased:Connect(function()
+ConnectTracked(UIS.WindowFocusReleased, function()
     table.clear(heldSkills)
 end)
 
@@ -6312,7 +6361,8 @@ end
 
 local TARGET_SCAN_INTERVAL = 0.05
 local lastScanAt = 0
-RunService.RenderStepped:Connect(function()
+ConnectTracked(RunService.RenderStepped, function()
+    if not RuntimeAlive() then return end
     local wantAim = _G.SilentAimM1R or _G.SilentAimSkill
     if not wantAim and not _G.SilentAimShowLine then
         currentSilentAimTarget = nil
@@ -6459,8 +6509,8 @@ local function LockHotkeyStartLoop()
     ChaseAPI.HotkeyTarget = targetPlayer
     ChaseAPI.Start("hotkey")
 
-    task.spawn(function()
-        while LockHotkey.active do
+    SpawnTracked(function()
+        while RuntimeAlive() and LockHotkey.active do
             task.wait(0.1)
             local tPlayer = LockHotkey.target
             if not tPlayer or not tPlayer.Parent or not tPlayer.Character then
@@ -6648,7 +6698,7 @@ local function CreateLockHotkeyGui()
             end
         end)
     end)
-    LockHotkey.conns.dragMove = UIS.InputChanged:Connect(function(input)
+    LockHotkey.conns.dragMove = ConnectTracked(UIS.InputChanged, function(input)
         if not dragging then return end
         if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
             return
@@ -6673,7 +6723,7 @@ local function StartLockHotkey()
     end
 
     if LockHotkey.conn then return end
-    LockHotkey.conn = UIS.InputBegan:Connect(function(input)
+    LockHotkey.conn = ConnectTracked(UIS.InputBegan, function(input)
         if not _G.LockHotkey then return end
         if UIS:GetFocusedTextBox() then return end
         if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
@@ -6943,8 +6993,8 @@ do
 
     local function startAutoSoru()
         if autoSoruConn then return end
-        autoSoruConn = task.spawn(function()
-            while _G.AutoSoru do
+        autoSoruConn = SpawnTracked(function()
+            while RuntimeAlive() and _G.AutoSoru do
                 pcall(soruToClosestPlayer)
                 task.wait(1)
             end
