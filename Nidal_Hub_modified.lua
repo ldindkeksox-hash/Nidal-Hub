@@ -631,1076 +631,79 @@ function LDropdown(opts)
 end
 
 _G.FOVMode = _G.SilentAimFOVMode or "跟随鼠标"
--- NIDAL MENU - interface compacte au clavier, sans curseur ni clic requis.
-local TweenService = game:GetService("TweenService")
-local ToggleHotkeyBindings = {}
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/realkismile/RJRHub/refs/heads/main/UI"))()
 
-local NidalUI = {}
-local WindowMethods = {}
-local TabMethods = {}
-local ComponentMethods = {}
+-- Nidal Hub: thème sombre bleu nuit avec accents violet/cyan.
+-- Le thème est ajouté à WindUI pour conserver le sélecteur de thèmes existant.
+WindUI:AddTheme({
+    Name = "Nidal",
+    Dark = true,
+    Glass = Color3.fromRGB(10, 13, 28),
+    Accent = Color3.fromRGB(151, 105, 255),
+    Accent2 = Color3.fromRGB(30, 211, 235),
+    Outline = Color3.fromRGB(103, 119, 164),
+    Text = Color3.fromRGB(241, 245, 255),
+    Placeholder = Color3.fromRGB(139, 151, 181),
+})
 
-local Palette = {
-    Background = Color3.fromRGB(7, 11, 19),
-    Panel = Color3.fromRGB(11, 17, 29),
-    Header = Color3.fromRGB(8, 29, 55),
-    Row = Color3.fromRGB(14, 21, 34),
-    RowAlt = Color3.fromRGB(11, 18, 30),
-    Selected = Color3.fromRGB(17, 48, 82),
-    Accent = Color3.fromRGB(16, 177, 235),
-    Accent2 = Color3.fromRGB(32, 111, 235),
-    Text = Color3.fromRGB(237, 244, 255),
-    Muted = Color3.fromRGB(139, 158, 184),
-    Off = Color3.fromRGB(70, 83, 101),
-    Border = Color3.fromRGB(35, 75, 112),
-}
-
-local function CopyValue(value)
-    if type(value) ~= "table" then return value end
-    local copy = {}
-    for key, child in pairs(value) do copy[key] = CopyValue(child) end
-    return copy
+local availableThemesCheck = WindUI:GetThemes()
+-- Les anciennes configurations en thème Dark passent sur le nouveau thème Nidal.
+if _G.Theme == "Dark" or not availableThemesCheck[_G.Theme] then
+    _G.Theme = "Nidal"
 end
-
-local function Make(className, properties, parent)
-    local object = Instance.new(className)
-    for key, value in pairs(properties or {}) do
-        object[key] = value
-    end
-    object.Parent = parent
-    return object
-end
-
-local function AddCorner(object, radius)
-    Make("UICorner", { CornerRadius = UDim.new(0, radius or 6) }, object)
-end
-
-local function AddStroke(object, color, thickness, transparency)
-    return Make("UIStroke", {
-        Color = color or Palette.Border,
-        Thickness = thickness or 1,
-        Transparency = transparency or 0,
-    }, object)
-end
-
-local function FormatItemValue(item)
-    local value = item.Value
-    if item.Type == "toggle" then
-        return value and "ON" or "OFF"
-    elseif item.Type == "dropdown" then
-        if type(value) == "table" then
-            if #value == 0 then return "NONE" end
-            return table.concat(value, ", ")
-        end
-        return tostring(value or "—")
-    elseif item.Type == "slider" then
-        return tostring(math.floor((tonumber(value) or 0) * 100 + 0.5) / 100)
-    elseif item.Type == "input" then
-        local text = tostring(value or "")
-        if #text > 16 then text = string.sub(text, 1, 13) .. "..." end
-        return text == "" and "EDIT" or text
-    elseif item.Type == "keybind" then
-        return tostring(value or "—")
-    elseif item.Type == "colorpicker" then
-        return "COLOR"
-    elseif item.Type == "button" then
-        return "ENTER  ›"
-    elseif item.Type == "paragraph" then
-        return item.Action and "ENTER  ›" or ""
-    end
-    return ""
-end
-
-local function CallItem(item, value)
-    if type(item.Callback) == "function" then
-        local ok, err = pcall(item.Callback, value)
-        if not ok then
-            warn("[Nidal Hub] Callback error:", item.Title, err)
-        end
-    end
-end
-
-function ComponentMethods:Set(value)
-    if self.Locked then return self end
-    self.Value = value
-    self.Item.Value = CopyValue(value)
-    CallItem(self.Item, CopyValue(value))
-    self.Item.Window:UpdateItemVisual(self.Item)
-    return self
-end
-
-function ComponentMethods:SetValue(value, silent)
-    self.Value = CopyValue(value)
-    self.Item.Value = CopyValue(value)
-    if not silent then CallItem(self.Item, CopyValue(value)) end
-    self.Item.Window:UpdateItemVisual(self.Item)
-    return self
-end
-
-function ComponentMethods:Refresh(values, preserve)
-    self.Item.Values = CopyValue(values or {})
-    if not preserve or (type(self.Value) == "string" and not table.find(self.Item.Values, self.Value)) then
-        self:SetValue(self.Item.Values[1], true)
-    end
-    self.Item.Window:Render()
-    return self
-end
-
-function ComponentMethods:Unlock()
-    self.Locked = false
-    return self
-end
-
-function ComponentMethods:Lock()
-    self.Locked = true
-    return self
-end
-
-local function RegisterItem(tab, itemType, options)
-    options = options or {}
-    local item = {
-        Type = itemType,
-        Title = tostring(options.Title or options.Name or itemType),
-        Desc = options.Desc,
-        Callback = options.Callback,
-        Options = options,
-        Window = tab.Window,
-        Tab = tab,
-        Locked = false,
-    }
-
-    if itemType == "toggle" then
-        item.Value = options.Value == true
-    elseif itemType == "dropdown" then
-        item.Values = CopyValue(options.Values or {})
-        item.Multi = options.Multi == true
-        item.Value = CopyValue(options.Value)
-        if item.Value == nil and not item.Multi then item.Value = item.Values[1] end
-        item.ActiveChoiceIndex = 1
-    elseif itemType == "slider" then
-        local range = options.Value
-        if type(range) == "table" then
-            item.Min = tonumber(range.Min) or 0
-            item.Max = tonumber(range.Max) or 100
-            item.Value = tonumber(range.Default) or item.Min
-        else
-            item.Min = tonumber(options.Min) or 0
-            item.Max = tonumber(options.Max) or 100
-            item.Value = tonumber(range) or item.Min
-        end
-        item.Step = tonumber(options.Step) or math.max(math.abs(item.Max - item.Min) / 100, 0.1)
-    elseif itemType == "input" then
-        item.Value = tostring(options.Value or "")
-    elseif itemType == "keybind" then
-        item.Value = tostring(options.Value or "")
-    elseif itemType == "colorpicker" then
-        item.Value = options.Default or Color3.fromRGB(255, 255, 255)
-        item.PresetIndex = 1
-    elseif itemType == "paragraph" then
-        item.Value = options.Desc or ""
-        item.Action = options.Buttons and options.Buttons[1] or nil
-    end
-
-    local component = setmetatable({
-        Item = item,
-        Value = CopyValue(item.Value),
-        Locked = false,
-    }, { __index = ComponentMethods })
-    item.Component = component
-    table.insert(tab.Items, item)
-    if tab.Window.Visible then tab.Window:Render() end
-    return component
-end
-
-function TabMethods:Toggle(options)
-    return RegisterItem(self, "toggle", options)
-end
-
-function TabMethods:Dropdown(options)
-    return RegisterItem(self, "dropdown", options)
-end
-
-function TabMethods:Slider(options)
-    return RegisterItem(self, "slider", options)
-end
-
-function TabMethods:Input(options)
-    return RegisterItem(self, "input", options)
-end
-
-function TabMethods:Button(options)
-    return RegisterItem(self, "button", options)
-end
-
-function TabMethods:Keybind(options)
-    return RegisterItem(self, "keybind", options)
-end
-
-function TabMethods:Colorpicker(options)
-    return RegisterItem(self, "colorpicker", options)
-end
-
-function TabMethods:Paragraph(options)
-    return RegisterItem(self, "paragraph", options)
-end
-
-function TabMethods:Divider()
-    RegisterItem(self, "divider", {})
-end
-
-function TabMethods:Section(options)
-    RegisterItem(self, "section", options or {})
-    return self
-end
-
-function WindowMethods:Tag()
-    return self
-end
-
-function WindowMethods:SetToggleKey(keyCode)
-    if typeof(keyCode) == "EnumItem" then
-        self.ToggleKey = keyCode
-    elseif type(keyCode) == "string" and Enum.KeyCode[keyCode] then
-        self.ToggleKey = Enum.KeyCode[keyCode]
-    end
-end
-
-function WindowMethods:SetTheme(themeName)
-    self.Theme = themeName or "Nidal"
-    return self
-end
-
-function WindowMethods:GetCurrentTheme()
-    return self.Theme or "Nidal"
-end
-
-function WindowMethods:Tab(options)
-    options = options or {}
-    local tab = setmetatable({
-        Window = self,
-        Index = #self.Tabs + 1,
-        Title = tostring(options.Title or "TAB"),
-        ShortTitle = tostring(options.ShortTitle or options.Title or "TAB"),
-        Items = {},
-    }, { __index = TabMethods })
-    table.insert(self.Tabs, tab)
-    self:RenderTabBar()
-    if self.CurrentTab == 0 then self.CurrentTab = 1 end
-    return tab
-end
-
-function WindowMethods:CreateTabButton(tab, index)
-    local button = Make("TextButton", {
-        Name = "Tab_" .. index,
-        Size = UDim2.fromOffset(58, 25),
-        BackgroundColor3 = Palette.Row,
-        BackgroundTransparency = 0,
-        BorderSizePixel = 0,
-        AutoButtonColor = false,
-        Active = false,
-        Selectable = false,
-        Text = string.upper(string.sub(tab.ShortTitle, 1, 7)),
-        TextColor3 = Palette.Muted,
-        Font = Enum.Font.GothamBold,
-        TextSize = 9,
-    }, self.TabStrip)
-    AddCorner(button, 5)
-    return button
-end
-
-function WindowMethods:RenderTabBar()
-    if not self.TabStrip then return end
-    for _, child in ipairs(self.TabStrip:GetChildren()) do
-        if child:IsA("GuiObject") and child ~= self.TabLayout then child:Destroy() end
-    end
-    self.TabButtons = {}
-    for index, tab in ipairs(self.Tabs) do
-        self.TabButtons[index] = self:CreateTabButton(tab, index)
-    end
-    task.defer(function()
-        if self.TabLayout then
-            self.TabStrip.CanvasSize = UDim2.fromOffset(self.TabLayout.AbsoluteContentSize.X + 8, 0)
-        end
-        self:UpdateTabVisuals()
-    end)
-end
-
-function WindowMethods:UpdateTabVisuals()
-    for index, button in ipairs(self.TabButtons or {}) do
-        local selected = index == self.CurrentTab
-        button.BackgroundColor3 = selected and Palette.Selected or Palette.Row
-        button.TextColor3 = selected and Palette.Accent or Palette.Muted
-        button.TextTransparency = selected and 0 or 0.15
-    end
-    if self.TabStrip and #self.Tabs > 0 then
-        local x = math.max(0, (self.CurrentTab - 1) * 62 - 120)
-        self.TabStrip.CanvasPosition = Vector2.new(x, 0)
-    end
-end
-
-function WindowMethods:CreateRow(item, index)
-    local height = 30
-    if item.Type == "divider" then height = 9 end
-    if item.Type == "section" then height = 23 end
-    if item.Type == "paragraph" or (item.Desc and item.Desc ~= "") then height = 39 end
-
-    local row = Make("Frame", {
-        Name = "Option_" .. index,
-        Size = UDim2.new(1, -8, 0, height),
-        BackgroundColor3 = Palette.Row,
-        BorderSizePixel = 0,
-        LayoutOrder = index,
-    }, self.OptionList)
-
-    if item.Type == "divider" then
-        row.BackgroundTransparency = 1
-        Make("Frame", {
-            Name = "DividerLine",
-            AnchorPoint = Vector2.new(0, 0.5),
-            Position = UDim2.new(0, 7, 0.5, 0),
-            Size = UDim2.new(1, -14, 0, 1),
-            BackgroundColor3 = Palette.Border,
-            BorderSizePixel = 0,
-        }, row)
-        self.RowViews[index] = { Frame = row, Item = item }
-        return
-    end
-
-    AddCorner(row, 5)
-    local stroke = AddStroke(row, Palette.Accent, 1, 1)
-    local marker = Make("Frame", {
-        Name = "SelectedMarker",
-        Size = UDim2.new(0, 2, 1, -8),
-        Position = UDim2.fromOffset(3, 4),
-        BackgroundColor3 = Palette.Accent,
-        BorderSizePixel = 0,
-        Visible = false,
-    }, row)
-    AddCorner(marker, 2)
-
-    if item.Type == "section" then
-        Make("TextLabel", {
-            Name = "Title",
-            BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(10, 0),
-            Size = UDim2.new(1, -18, 1, 0),
-            Font = Enum.Font.GothamBold,
-            Text = string.upper(item.Title),
-            TextColor3 = Palette.Accent,
-            TextSize = 9,
-            TextXAlignment = Enum.TextXAlignment.Left,
-            TextTruncate = Enum.TextTruncate.AtEnd,
-        }, row)
-        self.RowViews[index] = { Frame = row, Stroke = stroke, Marker = marker, Item = item }
-        return
-    end
-
-    local title = Make("TextLabel", {
-        Name = "Title",
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(10, item.Desc and 5 or 0),
-        Size = UDim2.new(1, -116, 0, item.Desc and 16 or height),
-        Font = Enum.Font.GothamMedium,
-        Text = item.Title,
-        TextColor3 = Palette.Text,
-        TextSize = 10,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = item.Desc and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
-        TextTruncate = Enum.TextTruncate.AtEnd,
-    }, row)
-
-    local desc
-    if item.Desc and item.Desc ~= "" then
-        desc = Make("TextLabel", {
-            Name = "Description",
-            BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(10, 21),
-            Size = UDim2.new(1, -18, 0, 13),
-            Font = Enum.Font.Gotham,
-            Text = tostring(item.Desc),
-            TextColor3 = Palette.Muted,
-            TextSize = 8,
-            TextXAlignment = Enum.TextXAlignment.Left,
-            TextTruncate = Enum.TextTruncate.AtEnd,
-        }, row)
-    end
-
-    local valueLabel
-    local track, knob, fill, swatch, keyBadge, inputBox
-    if item.Type == "toggle" then
-        if item.HotkeyBinding then
-            keyBadge = Make("TextLabel", {
-                Name = "Hotkey",
-                Position = UDim2.new(1, -88, 0.5, -10),
-                Size = UDim2.fromOffset(38, 20),
-                BackgroundColor3 = Color3.fromRGB(22, 38, 58),
-                BorderSizePixel = 0,
-                Font = Enum.Font.GothamBold,
-                Text = item.HotkeyBinding.Key ~= "" and item.HotkeyBinding.Key or "K",
-                TextColor3 = Palette.Accent,
-                TextSize = 9,
-            }, row)
-            AddCorner(keyBadge, 4)
-        end
-        track = Make("Frame", {
-            Name = "ToggleTrack",
-            AnchorPoint = Vector2.new(1, 0.5),
-            Position = UDim2.new(1, -10, 0.5, 0),
-            Size = UDim2.fromOffset(27, 14),
-            BackgroundColor3 = Palette.Off,
-            BorderSizePixel = 0,
-        }, row)
-        AddCorner(track, 8)
-        knob = Make("Frame", {
-            Name = "ToggleKnob",
-            Position = UDim2.fromOffset(2, 2),
-            Size = UDim2.fromOffset(10, 10),
-            BackgroundColor3 = Color3.fromRGB(238, 245, 255),
-            BorderSizePixel = 0,
-        }, track)
-        AddCorner(knob, 6)
-    elseif item.Type == "slider" then
-        valueLabel = Make("TextLabel", {
-            Name = "Value",
-            BackgroundTransparency = 1,
-            AnchorPoint = Vector2.new(1, 0),
-            Position = UDim2.new(1, -8, 0, 0),
-            Size = UDim2.fromOffset(66, 27),
-            Font = Enum.Font.GothamBold,
-            TextColor3 = Palette.Accent,
-            TextSize = 9,
-            TextXAlignment = Enum.TextXAlignment.Right,
-        }, row)
-        local bar = Make("Frame", {
-            Name = "SliderBar",
-            Position = UDim2.new(0, 10, 1, -5),
-            Size = UDim2.new(1, -20, 0, 2),
-            BackgroundColor3 = Color3.fromRGB(45, 59, 78),
-            BorderSizePixel = 0,
-        }, row)
-        AddCorner(bar, 2)
-        fill = Make("Frame", {
-            Name = "SliderFill",
-            Size = UDim2.new(0, 0, 1, 0),
-            BackgroundColor3 = Palette.Accent,
-            BorderSizePixel = 0,
-        }, bar)
-        AddCorner(fill, 2)
-    elseif item.Type == "colorpicker" then
-        swatch = Make("Frame", {
-            Name = "ColorSwatch",
-            AnchorPoint = Vector2.new(1, 0.5),
-            Position = UDim2.new(1, -10, 0.5, 0),
-            Size = UDim2.fromOffset(20, 16),
-            BackgroundColor3 = typeof(item.Value) == "Color3" and item.Value or Color3.new(1, 1, 1),
-            BorderSizePixel = 0,
-        }, row)
-        AddCorner(swatch, 4)
-        AddStroke(swatch, Color3.fromRGB(190, 210, 230), 1, 0.55)
-    elseif item.Type == "input" then
-        valueLabel = Make("TextLabel", {
-            Name = "Value",
-            BackgroundTransparency = 1,
-            AnchorPoint = Vector2.new(1, 0),
-            Position = UDim2.new(1, -9, 0, 0),
-            Size = UDim2.fromOffset(110, 30),
-            Font = Enum.Font.Gotham,
-            TextColor3 = Palette.Muted,
-            TextSize = 8,
-            TextXAlignment = Enum.TextXAlignment.Right,
-            TextTruncate = Enum.TextTruncate.AtEnd,
-        }, row)
-        inputBox = Make("TextBox", {
-            Name = "EditBox",
-            Visible = false,
-            AnchorPoint = Vector2.new(1, 0.5),
-            Position = UDim2.new(1, -7, 0.5, 0),
-            Size = UDim2.fromOffset(126, 23),
-            BackgroundColor3 = Color3.fromRGB(8, 23, 40),
-            BorderSizePixel = 0,
-            ClearTextOnFocus = false,
-            Font = Enum.Font.Gotham,
-            Text = tostring(item.Value or ""),
-            TextColor3 = Palette.Text,
-            TextSize = 9,
-            PlaceholderText = tostring(item.Options.Placeholder or "Type value"),
-            TextXAlignment = Enum.TextXAlignment.Left,
-        }, row)
-        AddCorner(inputBox, 4)
-        inputBox.FocusLost:Connect(function(enterPressed)
-            if self.EditingItem ~= item then return end
-            self.EditingItem = nil
-            inputBox.Visible = false
-            valueLabel.Visible = true
-            if enterPressed then
-                item.Component:SetValue(inputBox.Text)
-            else
-                inputBox.Text = tostring(item.Value or "")
-                self:UpdateItemVisual(item)
-            end
-        end)
-    else
-        valueLabel = Make("TextLabel", {
-            Name = "Value",
-            BackgroundTransparency = 1,
-            AnchorPoint = Vector2.new(1, 0),
-            Position = UDim2.new(1, -9, 0, 0),
-            Size = UDim2.fromOffset(112, height),
-            Font = Enum.Font.GothamBold,
-            TextColor3 = Palette.Accent,
-            TextSize = 8,
-            TextXAlignment = Enum.TextXAlignment.Right,
-            TextTruncate = Enum.TextTruncate.AtEnd,
-        }, row)
-    end
-
-    self.RowViews[index] = {
-        Frame = row, Stroke = stroke, Marker = marker, Title = title, Desc = desc,
-        Value = valueLabel, Track = track, Knob = knob, Fill = fill,
-        Swatch = swatch, KeyBadge = keyBadge, Input = inputBox, Item = item,
-    }
-    self:UpdateItemVisual(item)
-end
-
-function WindowMethods:UpdateItemVisual(item)
-    if not self.RowViews then return end
-    for _, view in pairs(self.RowViews) do
-        if view.Item == item then
-            local valueText = FormatItemValue(item)
-            if view.Value then view.Value.Text = valueText end
-            if view.Track and view.Knob then
-                local enabled = item.Value == true
-                view.Track.BackgroundColor3 = enabled and Palette.Accent or Palette.Off
-                view.Knob.Position = enabled and UDim2.new(1, -12, 0, 2) or UDim2.fromOffset(2, 2)
-            end
-            if view.Fill then
-                local range = math.max(0.0001, item.Max - item.Min)
-                local alpha = math.clamp(((tonumber(item.Value) or item.Min) - item.Min) / range, 0, 1)
-                view.Fill.Size = UDim2.new(alpha, 0, 1, 0)
-            end
-            if view.Swatch and typeof(item.Value) == "Color3" then
-                view.Swatch.BackgroundColor3 = item.Value
-            end
-            if view.KeyBadge and item.HotkeyBinding then
-                local keyName = item.HotkeyBinding.Key
-                view.KeyBadge.Text = keyName ~= "" and keyName or "K"
-            end
-            if view.Input and self.EditingItem ~= item then
-                view.Input.Text = tostring(item.Value or "")
-            end
-            local selected = self.FocusArea == "items" and self:GetSelectedItem() == item
-            if view.Frame then
-                view.Frame.BackgroundColor3 = selected and Palette.Selected or Palette.Row
-            end
-            if view.Stroke then
-                view.Stroke.Transparency = selected and 0.15 or 1
-            end
-            if view.Marker then view.Marker.Visible = selected end
-            if view.Title and item.Type ~= "section" then
-                view.Title.TextColor3 = selected and Color3.fromRGB(255, 255, 255) or Palette.Text
-            end
-        end
-    end
-end
-
-function WindowMethods:UpdateVisuals()
-    self:UpdateTabVisuals()
-    if not self.RowViews then return end
-    for _, view in pairs(self.RowViews) do
-        local selected = view.Item and self.FocusArea == "items" and self:GetSelectedItem() == view.Item
-        if view.Frame and view.Item and view.Item.Type ~= "divider" then
-            view.Frame.BackgroundColor3 = selected and Palette.Selected or Palette.Row
-        end
-        if view.Stroke then view.Stroke.Transparency = selected and 0.15 or 1 end
-        if view.Marker then view.Marker.Visible = selected end
-        if view.Title and view.Item and view.Item.Type ~= "section" then
-            view.Title.TextColor3 = selected and Color3.fromRGB(255, 255, 255) or Palette.Text
-        end
-    end
-    if self.Footer then
-        if self.CapturingComponent then
-            self.Footer.Text = "PRESS A KEY TO ASSIGN   •   ESC CANCEL   •   DEL CLEAR"
-        elseif self.FocusArea == "tabs" then
-            self.Footer.Text = "← / →  CATEGORY     ↓  OPTIONS     G  CLOSE"
-        elseif self.EditingItem then
-            self.Footer.Text = "TYPE YOUR VALUE   •   ENTER SAVE   •   ESC CANCEL"
-        else
-            self.Footer.Text = "↑ / ↓  MOVE     ← / →  CHANGE     ENTER  SELECT     K  KEY"
-        end
-    end
-end
-
-function WindowMethods:Render()
-    if not self.OptionList or not self.Tabs[self.CurrentTab] then return end
-    for _, child in ipairs(self.OptionList:GetChildren()) do
-        if child:IsA("GuiObject") and child ~= self.OptionLayout then
-            child:Destroy()
-        end
-    end
-    self.RowViews = {}
-    local tab = self.Tabs[self.CurrentTab]
-    for index, item in ipairs(tab.Items) do
-        self:CreateRow(item, index)
-    end
-    task.defer(function()
-        if self.OptionLayout then
-            self.OptionList.CanvasSize = UDim2.fromOffset(0, self.OptionLayout.AbsoluteContentSize.Y + 8)
-        end
-        self:UpdateVisuals()
-        self:ScrollToSelection()
-    end)
-end
-
-function WindowMethods:GetNavigableIndices()
-    local result = {}
-    local tab = self.Tabs[self.CurrentTab]
-    if not tab then return result end
-    for index, item in ipairs(tab.Items) do
-        if item.Type ~= "divider" and item.Type ~= "section" then
-            table.insert(result, index)
-        end
-    end
-    return result
-end
-
-function WindowMethods:GetSelectedItem()
-    local tab = self.Tabs[self.CurrentTab]
-    return tab and tab.Items[self.SelectedItem] or nil
-end
-
-function WindowMethods:ScrollToSelection()
-    if not self.OptionList or not self.RowViews then return end
-    local selectedView = self.RowViews[self.SelectedItem]
-    if not selectedView or not selectedView.Frame then return end
-    local y = 0
-    for index = 1, self.SelectedItem - 1 do
-        local view = self.RowViews[index]
-        if view and view.Frame then y = y + view.Frame.AbsoluteSize.Y + 4 end
-    end
-    local itemHeight = selectedView.Frame.AbsoluteSize.Y
-    local current = self.OptionList.CanvasPosition.Y
-    local visible = self.OptionList.AbsoluteSize.Y
-    if y < current then
-        self.OptionList.CanvasPosition = Vector2.new(0, math.max(0, y - 4))
-    elseif y + itemHeight > current + visible then
-        self.OptionList.CanvasPosition = Vector2.new(0, math.max(0, y + itemHeight - visible + 5))
-    end
-end
-
-function WindowMethods:SelectTab(index)
-    index = tonumber(index) or 1
-    if #self.Tabs == 0 then return end
-    self.CurrentTab = math.clamp(index, 1, #self.Tabs)
-    self.SelectedItem = 1
-    self.FocusArea = "tabs"
-    if self.Visible then self:Render() end
-    self:UpdateVisuals()
-end
-
-function WindowMethods:SetVisible(visible, instant)
-    visible = visible == true
-    if self.Visible == visible then return end
-    self.Visible = visible
-    if visible then
-        self.MouseWasEnabled = UIS.MouseIconEnabled
-        UIS.MouseIconEnabled = false
-        self.Main.Visible = true
-        self.Main.Position = UDim2.new(0, -330, 0.5, -246)
-        self.Main.BackgroundTransparency = 0.2
-        local tween = TweenService:Create(self.Main, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
-            Position = UDim2.new(0, 34, 0.5, -246),
-            BackgroundTransparency = 0,
-        })
-        if instant then tween:Cancel(); self.Main.Position = UDim2.new(0, 34, 0.5, -246) else tween:Play() end
-        self:Render()
-        self:UpdateVisuals()
-    else
-        UIS.MouseIconEnabled = self.MouseWasEnabled ~= false
-        if instant then
-            self.Main.Visible = false
-        else
-            local tween = TweenService:Create(self.Main, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
-                Position = UDim2.new(0, -330, 0.5, -246),
-                BackgroundTransparency = 0.25,
-            })
-            tween:Play()
-            tween.Completed:Connect(function()
-                if not self.Visible then self.Main.Visible = false end
-            end)
-        end
-    end
-end
-
-function WindowMethods:Notify(data)
-    data = data or {}
-    if not self.Screen then return end
-    if self.Toast then self.Toast:Destroy() end
-    local toast = Make("Frame", {
-        Name = "NidalToast",
-        AnchorPoint = Vector2.new(1, 0),
-        Position = UDim2.new(1, 320, 0, 24),
-        Size = UDim2.fromOffset(270, 66),
-        BackgroundColor3 = Palette.Panel,
-        BorderSizePixel = 0,
-        ZIndex = 50,
-    }, self.Screen)
-    AddCorner(toast, 8)
-    AddStroke(toast, Palette.Accent, 1, 0.2)
-    Make("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(11, 7),
-        Size = UDim2.new(1, -20, 0, 17),
-        Font = Enum.Font.GothamBold,
-        Text = tostring(data.Title or "Nidal Hub"),
-        TextColor3 = Palette.Accent,
-        TextSize = 11,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        ZIndex = 51,
-    }, toast)
-    Make("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(11, 26),
-        Size = UDim2.new(1, -20, 1, -31),
-        Font = Enum.Font.Gotham,
-        Text = tostring(data.Content or ""),
-        TextWrapped = true,
-        TextColor3 = Palette.Text,
-        TextSize = 9,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        ZIndex = 51,
-    }, toast)
-    self.Toast = toast
-    TweenService:Create(toast, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
-        Position = UDim2.new(1, -18, 0, 24)
-    }):Play()
-    task.delay(tonumber(data.Duration) or 3, function()
-        if toast and toast.Parent then
-            local hide = TweenService:Create(toast, TweenInfo.new(0.18), { Position = UDim2.new(1, 320, 0, 24) })
-            hide:Play()
-            hide.Completed:Connect(function() if toast then toast:Destroy() end end)
-        end
-    end)
-end
-
-function WindowMethods:BeginInput(item)
-    local view
-    for _, candidate in pairs(self.RowViews) do
-        if candidate.Item == item then view = candidate break end
-    end
-    if not view or not view.Input then return end
-    self.EditingItem = item
-    if view.Value then view.Value.Visible = false end
-    view.Input.Visible = true
-    view.Input.Text = tostring(item.Value or "")
-    self:UpdateVisuals()
-    view.Input:CaptureFocus()
-    view.Input.CursorPosition = #view.Input.Text + 1
-end
-
-function WindowMethods:ChangeSelected(delta)
-    local item = self:GetSelectedItem()
-    if not item then return end
-    if item.Type == "toggle" then
-        item.Component:Set(delta > 0)
-    elseif item.Type == "dropdown" then
-        local values = item.Values or {}
-        if #values == 0 then return end
-        local current = item.ActiveChoiceIndex or 1
-        if not item.Multi then
-            local found = table.find(values, item.Value)
-            if found then current = found end
-        end
-        current = ((current - 1 + delta) % #values) + 1
-        item.ActiveChoiceIndex = current
-        if not item.Multi then
-            item.Component:SetValue(values[current])
-        else
-            self:UpdateItemVisual(item)
-        end
-    elseif item.Type == "slider" then
-        local nextValue = (tonumber(item.Value) or item.Min) + (item.Step * delta)
-        nextValue = math.clamp(nextValue, item.Min, item.Max)
-        if item.Max - item.Min <= 100 then
-            nextValue = math.floor(nextValue * 10 + 0.5) / 10
-        else
-            nextValue = math.floor(nextValue + 0.5)
-        end
-        item.Component:SetValue(nextValue)
-    elseif item.Type == "colorpicker" then
-        local colors = {
-            Color3.fromRGB(28, 202, 242), Color3.fromRGB(43, 119, 255),
-            Color3.fromRGB(151, 105, 255), Color3.fromRGB(255, 72, 96),
-            Color3.fromRGB(66, 208, 126), Color3.fromRGB(255, 196, 74),
-            Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 135, 54),
-            Color3.fromRGB(255, 105, 180), Color3.fromRGB(124, 145, 165),
-        }
-        item.PresetIndex = ((item.PresetIndex - 1 + delta) % #colors) + 1
-        item.Component:SetValue(colors[item.PresetIndex])
-    end
-end
-
-function WindowMethods:ActivateSelected()
-    local item = self:GetSelectedItem()
-    if not item or (item.Component and item.Component.Locked) then return end
-    if item.Type == "toggle" then
-        item.Component:Set(not item.Value)
-    elseif item.Type == "button" then
-        CallItem(item)
-    elseif item.Type == "paragraph" and item.Action and type(item.Action.Callback) == "function" then
-        pcall(item.Action.Callback)
-    elseif item.Type == "dropdown" then
-        if item.Multi then
-            local values = item.Values or {}
-            if #values == 0 then return end
-            local selected = values[item.ActiveChoiceIndex or 1]
-            local copy = CopyValue(item.Value or {})
-            local found = table.find(copy, selected)
-            if found then table.remove(copy, found) else table.insert(copy, selected) end
-            item.Component:SetValue(copy)
-        else
-            self:ChangeSelected(1)
-        end
-    elseif item.Type == "input" then
-        self:BeginInput(item)
-    elseif item.Type == "keybind" then
-        self.CapturingComponent = item.Component
-        self:UpdateVisuals()
-    end
-end
-
-function WindowMethods:MoveSelection(delta)
-    local nav = self:GetNavigableIndices()
-    if #nav == 0 then return end
-    local currentPosition = table.find(nav, self.SelectedItem) or 1
-    if delta < 0 and currentPosition == 1 then
-        self.FocusArea = "tabs"
-        self:UpdateVisuals()
-        return
-    end
-    currentPosition = ((currentPosition - 1 + delta) % #nav) + 1
-    self.SelectedItem = nav[currentPosition]
-    self:UpdateVisuals()
-    self:ScrollToSelection()
-end
-
-function WindowMethods:Navigate(keyName)
-    if keyName == "Left" or keyName == "Right" then
-        local delta = keyName == "Right" and 1 or -1
-        if self.FocusArea == "tabs" then
-            self:SelectTab(((self.CurrentTab - 1 + delta) % #self.Tabs) + 1)
-            self.FocusArea = "tabs"
-            self:UpdateVisuals()
-        else
-            self:ChangeSelected(delta)
-        end
-    elseif keyName == "Up" then
-        if self.FocusArea == "items" then self:MoveSelection(-1) end
-    elseif keyName == "Down" then
-        if self.FocusArea == "tabs" then
-            local nav = self:GetNavigableIndices()
-            if #nav > 0 then
-                self.FocusArea = "items"
-                self.SelectedItem = nav[1]
-                self:UpdateVisuals()
-                self:ScrollToSelection()
-            end
-        else
-            self:MoveSelection(1)
-        end
-    elseif keyName == "Return" or keyName == "Space" then
-        if self.FocusArea == "tabs" then
-            local nav = self:GetNavigableIndices()
-            if #nav > 0 then
-                self.FocusArea = "items"
-                self.SelectedItem = nav[1]
-                self:UpdateVisuals()
-            end
-        else
-            self:ActivateSelected()
-        end
-    elseif keyName == "Escape" then
-        if self.FocusArea == "items" then
-            self.FocusArea = "tabs"
-            self.CapturingComponent = nil
-            self:UpdateVisuals()
-        end
-    end
-end
-
-function NidalUI:CreateWindow(options)
-    local window = setmetatable({
-        Tabs = {}, CurrentTab = 0, SelectedItem = 1, FocusArea = "tabs",
-        Visible = false, ToggleKey = options.ToggleKey or Enum.KeyCode.G,
-        Theme = "Nidal", TabButtons = {}, RowViews = {},
-    }, { __index = WindowMethods })
-
-    local playerGui = LocalPlayer:WaitForChild("PlayerGui")
-    local old = playerGui:FindFirstChild("NidalHubKeyboardGui")
-    if old then old:Destroy() end
-
-    window.Screen = Make("ScreenGui", {
-        Name = "NidalHubKeyboardGui",
-        ResetOnSpawn = false,
-        IgnoreGuiInset = true,
-        DisplayOrder = 10000,
-        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-    }, playerGui)
-
-    window.Main = Make("Frame", {
-        Name = "NidalMenu",
-        Position = UDim2.new(0, -330, 0.5, -246),
-        Size = UDim2.fromOffset(300, 492),
-        BackgroundColor3 = Palette.Panel,
-        BorderSizePixel = 0,
-        Visible = false,
-        ClipsDescendants = true,
-    }, window.Screen)
-    AddCorner(window.Main, 10)
-    AddStroke(window.Main, Palette.Accent, 1.2, 0.12)
-    Make("UIGradient", {
-        Rotation = 90,
-        Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Color3.fromRGB(15, 25, 42)),
-            ColorSequenceKeypoint.new(1, Color3.fromRGB(6, 10, 18)),
-        }),
-    }, window.Main)
-
-    local header = Make("Frame", {
-        Name = "Header",
-        Position = UDim2.fromOffset(0, 0),
-        Size = UDim2.new(1, 0, 0, 70),
-        BackgroundColor3 = Palette.Header,
-        BorderSizePixel = 0,
-    }, window.Main)
-    Make("UIGradient", {
-        Rotation = 0,
-        Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Color3.fromRGB(7, 37, 73)),
-            ColorSequenceKeypoint.new(0.55, Color3.fromRGB(9, 29, 57)),
-            ColorSequenceKeypoint.new(1, Color3.fromRGB(7, 15, 31)),
-        }),
-    }, header)
-
-    local logo = Make("Frame", {
-        Position = UDim2.fromOffset(12, 12),
-        Size = UDim2.fromOffset(45, 45),
-        BackgroundColor3 = Color3.fromRGB(10, 63, 107),
-        BorderSizePixel = 0,
-    }, header)
-    AddCorner(logo, 7)
-    AddStroke(logo, Palette.Accent, 1.2, 0.12)
-    Make("TextLabel", {
-        BackgroundTransparency = 1,
-        Size = UDim2.fromScale(1, 1),
-        Font = Enum.Font.GothamBlack,
-        Text = "N",
-        TextColor3 = Color3.fromRGB(43, 213, 255),
-        TextSize = 30,
-    }, logo)
-    Make("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(66, 12),
-        Size = UDim2.new(1, -76, 0, 27),
-        Font = Enum.Font.GothamBlack,
-        Text = "NIDAL MENU",
-        TextColor3 = Color3.fromRGB(42, 211, 255),
-        TextSize = 19,
-        TextXAlignment = Enum.TextXAlignment.Left,
-    }, header)
-    Make("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(67, 39),
-        Size = UDim2.new(1, -78, 0, 15),
-        Font = Enum.Font.GothamMedium,
-        Text = "BLOX FRUITS  •  KEYBOARD CONTROL",
-        TextColor3 = Color3.fromRGB(142, 183, 215),
-        TextSize = 8,
-        TextXAlignment = Enum.TextXAlignment.Left,
-    }, header)
-    Make("Frame", {
-        Position = UDim2.new(0, 0, 1, -1),
-        Size = UDim2.new(1, 0, 0, 1),
-        BackgroundColor3 = Palette.Accent,
-        BackgroundTransparency = 0.3,
-        BorderSizePixel = 0,
-    }, header)
-
-    window.TabStrip = Make("ScrollingFrame", {
-        Name = "CategoryTabs",
-        Position = UDim2.fromOffset(7, 77),
-        Size = UDim2.new(1, -14, 0, 31),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        ScrollBarThickness = 0,
-        ScrollingDirection = Enum.ScrollingDirection.X,
-        CanvasSize = UDim2.fromOffset(0, 0),
-    }, window.Main)
-    window.TabLayout = Make("UIListLayout", {
-        FillDirection = Enum.FillDirection.Horizontal,
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        Padding = UDim.new(0, 4),
-    }, window.TabStrip)
-
-    window.OptionList = Make("ScrollingFrame", {
-        Name = "Options",
-        Position = UDim2.fromOffset(7, 113),
-        Size = UDim2.new(1, -14, 1, -148),
-        BackgroundColor3 = Color3.fromRGB(7, 12, 21),
-        BackgroundTransparency = 0.16,
-        BorderSizePixel = 0,
-        ScrollBarThickness = 3,
-        ScrollBarImageColor3 = Palette.Accent,
-        ScrollingDirection = Enum.ScrollingDirection.Y,
-        CanvasSize = UDim2.fromOffset(0, 0),
-    }, window.Main)
-    AddCorner(window.OptionList, 6)
-    window.OptionLayout = Make("UIListLayout", {
-        FillDirection = Enum.FillDirection.Vertical,
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        Padding = UDim.new(0, 4),
-    }, window.OptionList)
-    Make("UIPadding", {
-        PaddingTop = UDim.new(0, 5),
-        PaddingBottom = UDim.new(0, 5),
-        PaddingLeft = UDim.new(0, 4),
-        PaddingRight = UDim.new(0, 4),
-    }, window.OptionList)
-
-    window.Footer = Make("TextLabel", {
-        Name = "KeyboardHints",
-        Position = UDim2.new(0, 8, 1, -27),
-        Size = UDim2.new(1, -16, 0, 19),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.GothamMedium,
-        Text = "← / →  CATEGORY     ↓  OPTIONS     G  CLOSE",
-        TextColor3 = Palette.Muted,
-        TextSize = 7,
-        TextXAlignment = Enum.TextXAlignment.Center,
-    }, window.Main)
-
-    return window
-end
-
-local Window = NidalUI:CreateWindow({
-    Title = "Nidal Menu",
-    Size = UDim2.fromOffset(300, 492),
+WindUI:SetTheme(_G.Theme)
+
+local Window = WindUI:CreateWindow({
+    Title = "Nidal Hub",
+    -- Author volontairement absent : aucun lien Discord/site n'est affiché dans l'en-tête.
+    Folder = "WindUI",
+    Size = UDim2.fromOffset(760, 560),
+    MinSize = Vector2.new(620, 460),
+    MaxSize = Vector2.new(1100, 820),
+    SideBarWidth = 184,
+    Radius = 22,
+    Theme = _G.Theme,
+    Font = "BuilderSans",
+    HideSearchBar = false,
+    ShowTabTitle = true,
+    Resizable = true,
+    Transparent = true,
+    Topbar = {
+        ButtonsType = "Mac",
+    },
+    Icon = "sparkles",
+    IconThemed = true,
+    OpenButton = {
+        Title = "Nidal Hub",
+        Icon = "sparkles",
+        CornerRadius = UDim.new(0, 14),
+        StrokeThickness = 2,
+        Enabled = true,
+        OnlyMobile = false,
+        Draggable = true,
+        OnlyIcon = false,
+        Color = ColorSequence.new(
+            Color3.fromRGB(151, 105, 255),
+            Color3.fromRGB(30, 211, 235)
+        ),
+    },
     ToggleKey = Enum.KeyCode.G,
 })
-Window:Tag({ Title = "NIDAL", Color = Palette.Accent })
+
+-- Petite signature visuelle dans la barre supérieure.
+Window:Tag({ Title = "NIDAL", Icon = "sparkles", Color = Color3.fromRGB(30, 211, 235) })
 
 local RJR = {
-    [L("主要功能")] = Window:Tab({ Title = L("主要功能"), ShortTitle = "MAIN" }),
-    [L("杀戮光环")] = Window:Tab({ Title = L("杀戮光环"), ShortTitle = "AURA" }),
-    ["ESP"] = Window:Tab({ Title = "ESP", ShortTitle = "ESP" }),
-    [L("绘制")] = Window:Tab({ Title = L("FOV"), ShortTitle = "DRAW" }),
-    [L("传送")] = Window:Tab({ Title = L("传送"), ShortTitle = "TP" }),
-    [L("杂项")] = Window:Tab({ Title = L("杂项"), ShortTitle = "MISC" }),
-    [L("商店")] = Window:Tab({ Title = L("商店"), ShortTitle = "SHOP" }),
-    [L("服务器")] = Window:Tab({ Title = L("服务器"), ShortTitle = "SERVER" }),
-    [L("设置")] = Window:Tab({ Title = L("设置"), ShortTitle = "SET" }),
+    [L("主要功能")] = Window:Tab({ Title = L("主要功能"), Icon = "zap" }),
+    [L("杀戮光环")] = Window:Tab({ Title = L("杀戮光环"), Icon = "flame" }),
+    ["ESP"]     = Window:Tab({ Title = "ESP", Icon = "eye" }),
+    [L("绘制")]     = Window:Tab({ Title = L("FOV"), Icon = "target" }),
+    [L("传送")]     = Window:Tab({ Title = L("传送"), Icon = "map-pin" }),
+    [L("杂项")]     = Window:Tab({ Title = L("杂项"), Icon = "sliders-horizontal" }),
+    [L("商店")]     = Window:Tab({ Title = L("商店"), Icon = "shopping-bag" }),
+    [L("服务器")]   = Window:Tab({ Title = L("服务器"), Icon = "server" }),
+    [L("设置")]     = Window:Tab({ Title = L("设置"), Icon = "settings" }),
 }
-
 local function ConfigGet(key)
     return _G[key]
 end
@@ -1721,95 +724,137 @@ local function Bind(key, hook)
     end
 end
 
+local ToggleHotkeyBindings = {}
 local ActiveToggleHotkeyCapture = nil
+
+local function ToggleHotkeyLabel(keyName)
+    if type(keyName) ~= "string" or keyName == "" then
+        return "—"
+    end
+    return keyName
+end
 
 local function CreateToggleWithHotkey(host, options, hotkeyId)
     local toggle = host:Toggle(options)
-    if not toggle or not toggle.Item then return toggle end
+    if not toggle or not toggle.ElementFrame then
+        return toggle
+    end
 
     hotkeyId = tostring(hotkeyId or options.HotkeyId or options.Title or "Toggle")
     local savedKey = _G.ToggleHotkeys[hotkeyId]
-    if type(savedKey) ~= "string" then savedKey = "" end
+    if type(savedKey) ~= "string" then
+        savedKey = ""
+    end
+
+    local header = toggle.ElementFrame:FindFirstChild("Header")
+    local inner = header and header:FindFirstChild("Inner")
+    local labels = inner and inner:FindFirstChild("Labels")
+    local control = header and header:FindFirstChild("Control")
+    if not control then
+        return toggle
+    end
+
+    -- Make room for a compact key square immediately before the existing toggle switch.
+    control.Size = UDim2.new(0, 100, 0, 28)
+    if labels then
+        labels.Size = UDim2.new(
+            labels.Size.X.Scale,
+            labels.Size.X.Offset - 52,
+            labels.Size.Y.Scale,
+            labels.Size.Y.Offset
+        )
+    end
+
+    local keyButton = Instance.new("TextButton")
+    keyButton.Name = "ToggleHotkeyButton"
+    keyButton.AnchorPoint = Vector2.new(1, 0.5)
+    keyButton.Position = UDim2.new(1, -52, 0.5, 0)
+    keyButton.Size = UDim2.fromOffset(38, 26)
+    keyButton.BackgroundColor3 = Color3.fromRGB(34, 38, 49)
+    keyButton.BorderSizePixel = 0
+    keyButton.AutoButtonColor = false
+    keyButton.Text = ToggleHotkeyLabel(savedKey)
+    keyButton.TextColor3 = Color3.fromRGB(235, 239, 248)
+    keyButton.Font = Enum.Font.GothamSemibold
+    keyButton.TextSize = 12
+    keyButton.TextTruncate = Enum.TextTruncate.AtEnd
+    keyButton.ZIndex = 10
+    keyButton.Parent = control
+
+    local keyCorner = Instance.new("UICorner")
+    keyCorner.CornerRadius = UDim.new(0, 7)
+    keyCorner.Parent = keyButton
+
+    local keyStroke = Instance.new("UIStroke")
+    keyStroke.Color = Color3.fromRGB(105, 113, 137)
+    keyStroke.Thickness = 1
+    keyStroke.Transparency = 0.2
+    keyStroke.Parent = keyButton
 
     local binding = {
         Id = hotkeyId,
         Key = savedKey,
         Toggle = toggle,
-        Item = toggle.Item,
+        Button = keyButton,
     }
-    toggle.Item.HotkeyBinding = binding
-    toggle.HotkeyBinding = binding
     table.insert(ToggleHotkeyBindings, binding)
-    if Window.Visible then Window:Render() end
+
+    keyButton.MouseButton1Click:Connect(function()
+        if ActiveToggleHotkeyCapture then
+            ActiveToggleHotkeyCapture.Button.Text = ToggleHotkeyLabel(ActiveToggleHotkeyCapture.Key)
+            ActiveToggleHotkeyCapture.Button.BackgroundColor3 = Color3.fromRGB(34, 38, 49)
+        end
+        ActiveToggleHotkeyCapture = binding
+        keyButton.Text = "..."
+        keyButton.BackgroundColor3 = Color3.fromRGB(65, 78, 112)
+    end)
+
     return toggle
 end
 
-UIS.InputBegan:Connect(function(input, gameProcessed)
-    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
-    local pressedKey = input.KeyCode.Name
-    if pressedKey == "Unknown" then return end
-
-    if Window.CapturingComponent then
-        local component = Window.CapturingComponent
-        Window.CapturingComponent = nil
-        if pressedKey == "Escape" then
-            Window:UpdateVisuals()
+UIS.InputBegan:Connect(function(input)
+    if ActiveToggleHotkeyCapture then
+        if input.UserInputType ~= Enum.UserInputType.Keyboard then
             return
         end
-        if pressedKey == "Backspace" or pressedKey == "Delete" then
-            pressedKey = ""
-        end
-        component:SetValue(pressedKey)
-        Window:UpdateVisuals()
-        return
-    end
 
-    if ActiveToggleHotkeyCapture then
+        local selectedKey = input.KeyCode.Name
         local binding = ActiveToggleHotkeyCapture
         ActiveToggleHotkeyCapture = nil
-        if pressedKey == "Escape" then
-            Window:UpdateItemVisual(binding.Item)
-            Window:UpdateVisuals()
+
+        if selectedKey == "Escape" then
+            binding.Button.Text = ToggleHotkeyLabel(binding.Key)
+            binding.Button.BackgroundColor3 = Color3.fromRGB(34, 38, 49)
             return
         end
-        if pressedKey == "Backspace" or pressedKey == "Delete" then
-            pressedKey = ""
-        elseif Window.ToggleKey and pressedKey == Window.ToggleKey.Name then
-            Window:Notify({ Title = "Nidal Menu", Content = "G est réservé à l'ouverture du menu.", Duration = 2 })
-            Window:UpdateVisuals()
-            return
+
+        if selectedKey == "Backspace" or selectedKey == "Delete" then
+            selectedKey = ""
         end
-        binding.Key = pressedKey
-        _G.ToggleHotkeys[binding.Id] = pressedKey
+
+        binding.Key = selectedKey
+        _G.ToggleHotkeys[binding.Id] = selectedKey
+        binding.Button.Text = ToggleHotkeyLabel(selectedKey)
+        binding.Button.BackgroundColor3 = Color3.fromRGB(34, 38, 49)
         SaveConfiguration()
-        Window:UpdateItemVisual(binding.Item)
-        Window:UpdateVisuals()
         return
     end
 
-    if UIS:GetFocusedTextBox() then return end
-
-    if Window.ToggleKey and input.KeyCode == Window.ToggleKey then
-        Window:SetVisible(not Window.Visible)
+    if UIS:GetFocusedTextBox() then
+        return
+    end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then
         return
     end
 
-    if Window.Visible then
-        if pressedKey == "K" and Window.FocusArea == "items" then
-            local selected = Window:GetSelectedItem()
-            local binding = selected and selected.HotkeyBinding
-            if binding then
-                ActiveToggleHotkeyCapture = binding
-                Window:UpdateVisuals()
-            end
-            return
-        end
-        Window:Navigate(pressedKey)
+    local pressedKey = input.KeyCode.Name
+    if pressedKey == "Unknown" then
         return
     end
 
     for _, binding in ipairs(ToggleHotkeyBindings) do
-        if binding.Key == pressedKey and binding.Toggle then
+        if binding.Key == pressedKey and binding.Toggle and binding.Toggle.ElementFrame
+            and binding.Toggle.ElementFrame.Parent then
             binding.Toggle:Set(not binding.Toggle.Value)
         end
     end
@@ -2458,7 +1503,7 @@ local function LoadCheapestRaidFruit()
         end)
         if okLoad and loaded == true then
             task.wait(0.4)
-            Window:Notify({
+            WindUI:Notify({
                 Title = L("自动逃跑/袭击"),
                 Content = L("取出果实: 已取出 ") .. cand.Name,
                 Duration = 3
@@ -2467,7 +1512,7 @@ local function LoadCheapestRaidFruit()
         end
     end
 
-    Window:Notify({ Title = L("自动逃跑/袭击"), Content = L("取出果实: 取出失败"), Duration = 3 })
+    WindUI:Notify({ Title = L("自动逃跑/袭击"), Content = L("取出果实: 取出失败"), Duration = 3 })
     return false
 end
 
@@ -2556,7 +1601,7 @@ local function StartAutoFlee()
                             result = TriggerRaid()
                         end
                         if result == true then
-                            Window:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 召唤袭击"), Duration = 3 })
+                            WindUI:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 召唤袭击"), Duration = 3 })
                             task.spawn(function()
                                 task.wait(8)
                                 if _G.AutoFlee then
@@ -2564,11 +1609,11 @@ local function StartAutoFlee()
                                 end
                             end)
                         elseif result == "nobutton" then
-                            Window:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 未找到袭击按钮"), Duration = 3 })
+                            WindUI:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 未找到袭击按钮"), Duration = 3 })
                         elseif result == "nochip" then
-                            Window:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 没有袭击芯片"), Duration = 3 })
+                            WindUI:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 没有袭击芯片"), Duration = 3 })
                         else
-                            Window:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 召唤失败"), Duration = 3 })
+                            WindUI:Notify({ Title = L("自动逃跑/袭击"), Content = L("副本: 召唤失败"), Duration = 3 })
                         end
                     end
                 else
@@ -4915,7 +3960,7 @@ local function LegacyServerHop()
                     if job and tostring(job):find("-", 1, true) then
                         job = tostring(job)
                         if job ~= currentJobId then
-                            Window:Notify({
+                            WindUI:Notify({
                                 Title = L("匹配到服务器"),
                                 Content = L("地区: ") .. tostring(info.Region) .. "\n"
                                     .. L("人数: ") .. info.Players .. "/" .. info.MaxPlayers .. "\n"
@@ -4952,7 +3997,7 @@ RJR[L("服务器")]:Dropdown({
     Callback = function(v)
         _G.ServerRegion = v
         SaveConfiguration()
-        Window:Notify({ Title = L("区域设置"), Content = L("已切换为: ") .. v, Duration = 2 })
+        WindUI:Notify({ Title = L("区域设置"), Content = L("已切换为: ") .. v, Duration = 2 })
     end
 })
 
@@ -4964,7 +4009,7 @@ RJR[L("服务器")]:Dropdown({
     Callback = function(v)
         ApplyPlayerRange(v)
         SaveConfiguration()
-        Window:Notify({ Title = L("人数设置"), Content = v .. " (" .. _G.HopMinPlayers .. "-" .. _G.HopMaxPlayers .. ")", Duration = 2 })
+        WindUI:Notify({ Title = L("人数设置"), Content = v .. " (" .. _G.HopMinPlayers .. "-" .. _G.HopMaxPlayers .. ")", Duration = 2 })
     end
 })
 
@@ -4976,7 +4021,7 @@ RJR[L("服务器")]:Dropdown(LDropdown({
     Callback = function(v)
         ApplyBountyRange(v)
         SaveConfiguration()
-        Window:Notify({ Title = L("赏金设置"), Content = L(v) .. " (" .. FormatNumber(_G.HopMinBounty) .. " - " .. FormatNumber(_G.HopMaxBounty) .. ")", Duration = 2 })
+        WindUI:Notify({ Title = L("赏金设置"), Content = L(v) .. " (" .. FormatNumber(_G.HopMinBounty) .. " - " .. FormatNumber(_G.HopMaxBounty) .. ")", Duration = 2 })
     end
 }))
 
@@ -4989,7 +4034,7 @@ RJR[L("服务器")]:Button({
         getgenv().IsServerHopping = true
         getgenv().ShuttingDown = true
 
-        Window:Notify({
+        WindUI:Notify({
             Title = L("自动跳服"),
             Content = L("准备跳服...") .. "\n\n"
                 .. L("设置区域为: ") .. _G.ServerRegion .. "\n"
@@ -5011,7 +4056,7 @@ RJR[L("服务器")]:Button({
             if not target then
                 if total > 0 then
                     getgenv().IsServerHopping = false
-                    Window:Notify({
+                    WindUI:Notify({
                         Title = L("自动跳服"),
                         Content = L("未找到匹配的服务器"),
                         Icon = "wind",
@@ -5023,7 +4068,7 @@ RJR[L("服务器")]:Button({
                 if LegacyServerHop() then return end
 
                 getgenv().IsServerHopping = false
-                Window:Notify({
+                WindUI:Notify({
                     Title = L("自动跳服"),
                     Content = L("跳服失败") .. "\n\n" .. L("请重新加入游戏"),
                     Icon = "wind",
@@ -5032,7 +4077,7 @@ RJR[L("服务器")]:Button({
                 return
             end
 
-            Window:Notify({
+            WindUI:Notify({
                 Title = L("匹配到服务器"),
                 Content = L("地区: ") .. tostring(target.Region) .. "\n"
                     .. L("人数: ") .. target.Count .. "/" .. Players.MaxPlayers .. "\n"
@@ -5050,7 +4095,7 @@ RJR[L("服务器")]:Button({
             end
             if not ok then
                 getgenv().IsServerHopping = false
-                Window:Notify({
+                WindUI:Notify({
                     Title = L("自动跳服"),
                     Content = L("跳服失败") .. "\n\n" .. L("请重新加入游戏"),
                     Icon = "wind",
@@ -5070,7 +4115,7 @@ RJR[L("服务器")]:Paragraph({
         Title = "Copy",
         Callback = function()
             setclipboard(game.JobId)
-            Window:Notify({ Title = L("复制成功"), Content = L("已复制当前服务器ID"), Duration = 2 })
+            WindUI:Notify({ Title = L("复制成功"), Content = L("已复制当前服务器ID"), Duration = 2 })
         end
     }}
 })
@@ -5088,7 +4133,7 @@ RJR[L("服务器")]:Button({
     Title = L("加入服务器 id"),
     Callback = function()
         if not _G.JobId or _G.JobId == "" then
-            Window:Notify({ Title = L("操作失败"), Content = L("请先输入服务器ID"), Duration = 2 })
+            WindUI:Notify({ Title = L("操作失败"), Content = L("请先输入服务器ID"), Duration = 2 })
             return
         end
         local args = {
@@ -5101,13 +4146,20 @@ RJR[L("服务器")]:Button({
     end
 })
 
-local currentThemeName = Window:GetCurrentTheme()
-local availableThemes = { Nidal = true }
-local themeList = { "Nidal" }
+local currentThemeName = WindUI:GetCurrentTheme()
+local availableThemes = WindUI:GetThemes()
+local themeList = {}
+for themeName, _ in pairs(availableThemes) do
+    table.insert(themeList, themeName)
+end
 
-RJR[L("设置")]:Paragraph({
+RJR[L("设置")]:Keybind({
     Title = L("窗口切换键"),
-    Desc = "G  —  touche fixe pour ouvrir / fermer Nidal Menu",
+    Desc = L("切换窗口显示状态"),
+    Value = "G",
+    Callback = function(v)
+        Window:SetToggleKey(Enum.KeyCode[v])
+    end
 })
 
 local function GetPlayerList()
@@ -5230,7 +4282,7 @@ local PlayerDropdown = RJR[L("传送")]:Dropdown({
     Callback = function(selectedValue)
         if selectedValue and selectedValue ~= "" then
             _G.SelectPly = selectedValue
-            Window:Notify({ Title = L("选择目标玩家"), Content = L("已设置为") .. selectedValue, Duration = 2 })
+            WindUI:Notify({ Title = L("选择目标玩家"), Content = L("已设置为") .. selectedValue, Duration = 2 })
         else
             _G.SelectPly = ""
         end
@@ -5252,7 +4304,7 @@ RJR[L("传送")]:Button({
                 end
             end
         end
-        Window:Notify({ Title = L("刷新玩家列表"), Content = L("加载完成"), Duration = 2 })
+        WindUI:Notify({ Title = L("刷新玩家列表"), Content = L("加载完成"), Duration = 2 })
     end
 })
 
@@ -5265,7 +4317,7 @@ CreateToggleWithHotkey(RJR[L("传送")], {
     Callback = function(value)
         _G.SpectatePlys = value
         if value and _G.SelectPly == "" then
-            Window:Notify({ Title = L("操作失败"), Content = L("请先选择目标玩家"), Duration = 2 })
+            WindUI:Notify({ Title = L("操作失败"), Content = L("请先选择目标玩家"), Duration = 2 })
             _G.SpectatePlys = false
             return
         end
@@ -5275,7 +4327,7 @@ CreateToggleWithHotkey(RJR[L("传送")], {
                 task.wait(0.1)
                 local TargetPlr = Players:FindFirstChild(_G.SelectPly)
                 if not TargetPlr or not TargetPlr.Character or not TargetPlr.Character:FindFirstChildOfClass("Humanoid") then
-                    Window:Notify({ Title = L("观战中断"), Content = L("目标玩家不存在/角色消失"), Duration = 2 })
+                    WindUI:Notify({ Title = L("观战中断"), Content = L("目标玩家不存在/角色消失"), Duration = 2 })
                     _G.SpectatePlys = false
                     break
                 end
@@ -5283,7 +4335,7 @@ CreateToggleWithHotkey(RJR[L("传送")], {
             until _G.SpectatePlys == false
             if LocalPlayer and LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid") then
                 Camera.CameraSubject = LocalPlayer.Character.Humanoid
-                Window:Notify({ Title = L("观战结束"), Content = L("已恢复本地视角"), Duration = 2 })
+                WindUI:Notify({ Title = L("观战结束"), Content = L("已恢复本地视角"), Duration = 2 })
             end
         end)
     end
@@ -5297,7 +4349,7 @@ CreateToggleWithHotkey(RJR[L("传送")], {
     Callback = function(value)
         _G.TeleportPly = value
         if value and _G.SelectPly == "" then
-            Window:Notify({ Title = L("操作失败"), Content = L("请先选择目标玩家"), Duration = 2 })
+            WindUI:Notify({ Title = L("操作失败"), Content = L("请先选择目标玩家"), Duration = 2 })
             _G.TeleportPly = false
             return
         end
@@ -5308,7 +4360,7 @@ CreateToggleWithHotkey(RJR[L("传送")], {
         end
 
         if value then
-            Window:Notify({
+            WindUI:Notify({
                 Title = L("传送开启"),
                 Content = L("已开始传送玩家（偏移X:")..(_G.TeleportOffsetX).." Y:"..(_G.TeleportOffsetY).." Z:"..(_G.TeleportOffsetZ).."）",
                 Duration = 2
@@ -5337,7 +4389,7 @@ CreateToggleWithHotkey(RJR[L("传送")], {
                 TeleportPlyConnection = nil
             end
             StopTween()
-            Window:Notify({ Title = L("传送关闭"), Content = L("已停止传送目标玩家"), Duration = 2 })
+            WindUI:Notify({ Title = L("传送关闭"), Content = L("已停止传送目标玩家"), Duration = 2 })
         end
     end
 }, "TeleportPly")
@@ -5441,16 +4493,16 @@ local Lock2Toggle = CreateToggleWithHotkey(RJR[L("传送")], {
         _G.Lock2 = value
         if value then
             if _G.SelectPly == "" then
-                Window:Notify({ Title = L("操作失败"), Content = L("请先选择目标玩家"), Duration = 2 })
+                WindUI:Notify({ Title = L("操作失败"), Content = L("请先选择目标玩家"), Duration = 2 })
                 _G.Lock2 = false
                 return
             end
             _G.TweenNearest = false
             ChaseStart("player")
-            Window:Notify({ Title = L("锁人2开启"), Content = L("平滑追踪目标，近距离自动锁定"), Duration = 2 })
+            WindUI:Notify({ Title = L("锁人2开启"), Content = L("平滑追踪目标，近距离自动锁定"), Duration = 2 })
         else
             ChaseStop()
-            Window:Notify({ Title = L("锁人2关闭"), Content = L("已停止锁定目标"), Duration = 2 })
+            WindUI:Notify({ Title = L("锁人2关闭"), Content = L("已停止锁定目标"), Duration = 2 })
         end
         SaveConfiguration()
     end
@@ -5464,10 +4516,10 @@ local NearestToggle = CreateToggleWithHotkey(RJR[L("传送")], {
         if value then
             _G.Lock2 = false
             ChaseStart("nearest")
-            Window:Notify({ Title = L("最近玩家传送开启"), Content = L("平滑追踪最近的玩家"), Duration = 2 })
+            WindUI:Notify({ Title = L("最近玩家传送开启"), Content = L("平滑追踪最近的玩家"), Duration = 2 })
         else
             ChaseStop()
-            Window:Notify({ Title = L("最近玩家传送关闭"), Content = L("已停止锁定目标"), Duration = 2 })
+            WindUI:Notify({ Title = L("最近玩家传送关闭"), Content = L("已停止锁定目标"), Duration = 2 })
         end
         SaveConfiguration()
     end
@@ -5533,7 +4585,7 @@ RJR[L("设置")]:Dropdown({
     Value = _G.Theme,
     Callback = function(v)
         _G.Theme = v
-        Window:SetTheme(v)
+        WindUI:SetTheme(v)
     end
 })
 
@@ -5541,7 +4593,7 @@ RJR[L("设置")]:Button({
     Title = L("保存配置"),
     Callback = function()
         SaveConfig(true)
-        Window:Notify({ Title = L("保存配置"), Content = L("加载完成"), Duration = 2 })
+        WindUI:Notify({ Title = L("保存配置"), Content = L("加载完成"), Duration = 2 })
     end
 })
 
@@ -5549,7 +4601,7 @@ RJR[L("设置")]:Button({
     Title = L("加载配置"),
     Callback = function()
         LoadConfig()
-        Window:Notify({ Title = L("加载配置"), Content = L("加载完成"), Duration = 2 })
+        WindUI:Notify({ Title = L("加载配置"), Content = L("加载完成"), Duration = 2 })
     end
 })
 
@@ -6051,7 +5103,7 @@ local function LockHotkeyStartLoop()
         end
     end
     if not targetPlayer then
-        Window:Notify({ Title = L("快捷锁人"), Content = L("请先选择目标玩家"), Duration = 1.5 })
+        WindUI:Notify({ Title = L("快捷锁人"), Content = L("请先选择目标玩家"), Duration = 1.5 })
         return
     end
 
@@ -6581,5 +5633,5 @@ end
 
 task.defer(function()
     SaveConfig(true)
-    Window:Notify({ Title = L("保存配置"), Content = L("自动保存已开启"), Duration = 3 })
+    WindUI:Notify({ Title = L("保存配置"), Content = L("自动保存已开启"), Duration = 3 })
 end)
