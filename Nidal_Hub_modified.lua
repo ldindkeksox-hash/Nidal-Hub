@@ -966,41 +966,15 @@ local RegisterHit = Net:WaitForChild("RE/RegisterHit")
 local RemoteSeed = Net:FindFirstChild("seed")
 local State = { FoundRemote = nil, FoundRemoteId = nil, LastAttack = 0 }
 
-local function GetRaidIslandPosition(island)
-    if not island then return nil end
-    if island:IsA("BasePart") then return island.Position end
-    if island:IsA("Model") then
-        local ok, pivot = pcall(function() return island:GetPivot() end)
-        if ok and pivot then return pivot.Position end
-    end
-    local part = island:FindFirstChildWhichIsA("BasePart", true)
-    return part and part.Position or nil
-end
-
--- Choose the island nearest to the player. The previous implementation always
--- selected Island 5 whenever it existed, even while the player was on Island 1.
-local function GetActiveRaidIsland(referenceRoot)
+local function GetActiveRaidIsland()
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
     if not locations then return nil, nil end
-
-    if not referenceRoot then
-        local character = LocalPlayer.Character
-        referenceRoot = character and character:FindFirstChild("HumanoidRootPart")
-    end
-
-    local bestIndex, bestIsland, bestDistance = nil, nil, math.huge
-    for index = 1, 5 do
+    for index = 5, 1, -1 do
         local island = locations:FindFirstChild("Island " .. tostring(index))
-        local position = GetRaidIslandPosition(island)
-        if island and position then
-            local distance = referenceRoot and (position - referenceRoot.Position).Magnitude or (6 - index)
-            if distance < bestDistance then
-                bestIndex, bestIsland, bestDistance = index, island, distance
-            end
-        end
+        if island then return index, island end
     end
-    return bestIndex, bestIsland
+    return nil, nil
 end
 
 local function RaidAttackEnabled()
@@ -2196,59 +2170,24 @@ local function EnsureRaidFlight(root)
     return position, gyro
 end
 
-local function GetRaidEnemyHumanoid(model)
-    if not model or not model:IsA("Model") then return nil end
-    return model:FindFirstChildOfClass("Humanoid")
-        or model:FindFirstChildWhichIsA("Humanoid", true)
-end
-
-local function GetRaidEnemyRoot(model)
-    if not model or not model:IsA("Model") then return nil end
-    local part = model:FindFirstChild("HumanoidRootPart", true)
-        or model:FindFirstChild("UpperTorso", true)
-        or model:FindFirstChild("Torso", true)
-        or model.PrimaryPart
-    if part and part:IsA("BasePart") then return part end
-    return model:FindFirstChildWhichIsA("BasePart", true)
-end
-
 local function GetNearestRaidEnemy(root, islandCFrame)
-    if not (root and root.Parent) then return nil end
-
-    -- Raid NPCs are normally placed in Workspace.Enemies. Some map versions
-    -- nest them in subfolders, so scan descendants instead of only direct children.
-    local containers = {}
-    local seenContainers = {}
-    local function addContainer(container)
-        if container and not seenContainers[container] then
-            seenContainers[container] = true
-            containers[#containers + 1] = container
-        end
-    end
-    addContainer(Workspace:FindFirstChild("Enemies"))
-    addContainer(Workspace:FindFirstChild("RaidEnemies"))
-    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
-    if worldOrigin then
-        addContainer(worldOrigin:FindFirstChild("Enemies"))
-        addContainer(worldOrigin:FindFirstChild("RaidEnemies"))
-    end
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if not (root and enemies and islandCFrame) then return nil end
 
     local nearest, nearestDistance = nil, math.huge
-    local seenModels = {}
-    for _, container in ipairs(containers) do
-        for _, item in ipairs(container:GetDescendants()) do
-            if item:IsA("Model") and not seenModels[item] then
-                seenModels[item] = true
-                local humanoid = GetRaidEnemyHumanoid(item)
-                local enemyRoot = GetRaidEnemyRoot(item)
-                if humanoid and humanoid.Health > 0 and enemyRoot and enemyRoot.Parent then
-                    local playerDistance = (enemyRoot.Position - root.Position).Magnitude
-                    -- Keep the scan focused on the raid area without requiring
-                    -- island markers to have streamed in first.
-                    if playerDistance <= 2400 and playerDistance < nearestDistance then
-                        nearestDistance = playerDistance
-                        nearest = { Model = item, Humanoid = humanoid, Root = enemyRoot }
-                    end
+    for _, model in ipairs(enemies:GetChildren()) do
+        if model:IsA("Model") then
+            local humanoid = model:FindFirstChildOfClass("Humanoid")
+            local enemyRoot = model:FindFirstChild("HumanoidRootPart")
+            if humanoid and humanoid.Health > 0 and enemyRoot and enemyRoot:IsA("BasePart") then
+                -- Search the raid area across neighboring islands so the character can
+                -- continue toward the next group after the current island is cleared.
+                local islandDistance = (enemyRoot.Position - islandCFrame.Position).Magnitude
+                local playerDistance = (enemyRoot.Position - root.Position).Magnitude
+                if islandDistance <= 1800 and playerDistance <= 1800
+                    and playerDistance < nearestDistance then
+                    nearestDistance = playerDistance
+                    nearest = { Model = model, Humanoid = humanoid, Root = enemyRoot }
                 end
             end
         end
@@ -2264,73 +2203,57 @@ local function StartRaidFarmLoop()
 
     raidFarmThread = task.spawn(function()
         while _G.RaidAutoComplete or _G.RaidInstantKill45 do
-            local stepOk, stepError = pcall(function()
-                local char = LocalPlayer.Character
-                local root = char and char:FindFirstChild("HumanoidRootPart")
-                local islandIndex, island = GetActiveRaidIsland(root)
-                local shouldMove = _G.RaidAutoComplete
-                    or (_G.RaidInstantKill45 and (islandIndex == 4 or islandIndex == 5))
+            local islandIndex, island = GetActiveRaidIsland()
+            local shouldMove = _G.RaidAutoComplete
+                or (_G.RaidInstantKill45 and (islandIndex == 4 or islandIndex == 5))
 
-                if not (root and shouldMove) then
-                    ClearRaidFlight()
-                    task.wait(0.2)
-                    return
-                end
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local islandCFrame = GetRaidIslandCFrame(island)
 
-                local islandCFrame = GetRaidIslandCFrame(island)
+            if root and islandCFrame and shouldMove then
                 local positionMover, gyroMover = EnsureRaidFlight(root)
-                if not (positionMover and gyroMover) then
-                    task.wait(0.25)
-                    return
-                end
-
-                local target = GetNearestRaidEnemy(root, islandCFrame)
-                if target then
-                    -- Follow continuously, then immediately select another living NPC
-                    -- when this target dies, disappears, or becomes invalid.
-                    repeat
-                        if not (_G.RaidAutoComplete
-                            or (_G.RaidInstantKill45 and (islandIndex == 4 or islandIndex == 5))) then
-                            break
-                        end
-                        if not root.Parent or not target.Model.Parent or not target.Root.Parent
-                            or not target.Humanoid.Parent or target.Humanoid.Health <= 0 then
-                            break
-                        end
-                        local hoverPosition = target.Root.Position + Vector3.new(0, 26, 0)
-                        positionMover.Position = hoverPosition
-                        gyroMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
-                        task.wait(0.12)
-                    until false
-                else
-                    -- Never derive a new +55-stud target from the player's current
-                    -- CFrame every pass: that makes the character climb endlessly
-                    -- when island markers/NPCs have not streamed yet.
-                    if islandCFrame then
-                        positionMover.Position = islandCFrame.Position + Vector3.new(0, 55, 0)
+                if positionMover and gyroMover then
+                    local target = GetNearestRaidEnemy(root, islandCFrame)
+                    if target then
+                        -- Stay above this NPC while the existing Fast Attack loop damages it.
+                        local targetStarted = tick()
+                        repeat
+                            if not (_G.RaidAutoComplete
+                                or (_G.RaidInstantKill45 and (islandIndex == 4 or islandIndex == 5))) then
+                                break
+                            end
+                            if not target.Model.Parent or not target.Root.Parent
+                                or not target.Humanoid.Parent or target.Humanoid.Health <= 0 then
+                                break
+                            end
+                            local hoverPosition = target.Root.Position + Vector3.new(0, 26, 0)
+                            positionMover.Position = hoverPosition
+                            gyroMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
+                            -- Update less frequently and keep a target for longer before rescanning.
+                            task.wait(0.18)
+                        until tick() - targetStarted >= 7
                     else
-                        positionMover.Position = root.Position
+                        -- No living NPC on the current island: hover near its center and keep scanning.
+                        positionMover.Position = islandCFrame.Position + Vector3.new(0, 55, 0)
+                        -- Pause briefly before switching to another island/target scan.
+                        task.wait(0.65)
                     end
-                    task.wait(0.4)
+                else
+                    task.wait(0.25)
                 end
-            end)
-
-            if not stepOk then
-                warn("[Nidal Hub] Auto Raid movement error: " .. tostring(stepError))
-                ClearRaidFlight()
-                task.wait(0.5)
             else
-                task.wait(0.08)
+                ClearRaidFlight()
+                task.wait(0.25)
             end
         end
-
         ClearRaidFlight()
         raidFarmThread = nil
     end)
 end
 
--- Watchdog: if the character respawns or a raid transition interrupts the worker,
--- restart the movement loop while Auto Complete remains enabled.
+
+-- Watchdog: restart the known-working flight loop if a character respawn or raid transition interrupts it.
 task.spawn(function()
     while true do
         if _G.RaidAutoComplete or _G.RaidInstantKill45 then
