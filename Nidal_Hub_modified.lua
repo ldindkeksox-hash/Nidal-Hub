@@ -1629,6 +1629,16 @@ local function NormalizeFruitName(name)
     return value
 end
 
+-- Fallback dealer prices are used only when the server's GetFruits catalogue
+-- does not contain a matching row. Values are Beli prices, not trade values.
+local RAID_FRUIT_FALLBACK_PRICES = {
+    rocket = 5000, spin = 7500, blade = 30000, spring = 60000,
+    bomb = 80000, smoke = 100000, spike = 180000, flame = 250000,
+    ice = 350000, sand = 420000, dark = 500000, eagle = 550000,
+    diamond = 600000, light = 650000, rubber = 750000,
+    ghost = 940000, magma = 960000,
+}
+
 local function FruitNamesMatch(a, b)
     local na, nb = NormalizeFruitName(a), NormalizeFruitName(b)
     return na ~= "" and nb ~= "" and (na == nb)
@@ -1653,6 +1663,7 @@ end
 
 local function FindNewPhysicalFruitTool(expectedName, snapshot)
     local containers = { LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }
+    local newFruitTools = {}
     for _, cont in ipairs(containers) do
         if cont then
             for _, tool in ipairs(cont:GetChildren()) do
@@ -1663,34 +1674,46 @@ local function FindNewPhysicalFruitTool(expectedName, snapshot)
                     local looksLikeFruit = tooltip:find("fruit", 1, true) ~= nil
                         or string.lower(toolName):find("fruit", 1, true) ~= nil
                         or (type(originalName) == "string" and originalName ~= "")
-                    if looksLikeFruit and (FruitNamesMatch(toolName, expectedName)
-                        or (type(originalName) == "string" and FruitNamesMatch(originalName, expectedName))) then
-                        return tool
+                    if looksLikeFruit then
+                        newFruitTools[#newFruitTools + 1] = tool
+                        if FruitNamesMatch(toolName, expectedName)
+                            or (type(originalName) == "string" and FruitNamesMatch(originalName, expectedName)) then
+                            return tool
+                        end
                     end
                 end
             end
         end
     end
+    -- Some game versions rename the physical tool after loading. Because the
+    -- snapshot was taken immediately before LoadFruit, a single newly-added
+    -- fruit tool is still unambiguous.
+    if #newFruitTools == 1 then return newFruitTools[1] end
     return nil
 end
 
 local function LoadCheapestRaidFruit()
     local commF = GetCommF()
     if not commF then
-        WindUI:Notify({ Title = "Raid Chip", Content = "CommF remote is unavailable.", Duration = 4 })
+        WindUI:Notify({ Title = "Raid Chip", Content = "Diagnostic: CommF_ remote unavailable.", Duration = 5 })
         return false
     end
 
-    -- IMPORTANT: getInventoryFruits is the stored inventory. GetFruits is only
-    -- the catalogue and must not be used as the list of fruits the player owns.
+    -- Read only the stored inventory. The returned Name is passed unchanged to LoadFruit.
     local okStored, stored = pcall(function()
         return commF:InvokeServer("getInventoryFruits")
     end)
-    if not okStored or type(stored) ~= "table" then
-        WindUI:Notify({ Title = "Raid Chip", Content = "Could not read your stored-fruit inventory.", Duration = 4 })
+    if not okStored then
+        WindUI:Notify({ Title = "Raid Chip", Content = "getInventoryFruits failed: " .. tostring(stored), Duration = 6 })
+        return false
+    end
+    if type(stored) ~= "table" then
+        WindUI:Notify({ Title = "Raid Chip", Content = "getInventoryFruits returned " .. typeof(stored) .. ", not a table.", Duration = 6 })
         return false
     end
 
+    -- Build a price lookup from the fruit catalogue, but never use the catalogue
+    -- itself as proof that the player owns a fruit.
     local priceByName = {}
     local okShop, shop = pcall(function()
         return commF:InvokeServer("GetFruits")
@@ -1698,25 +1721,34 @@ local function LoadCheapestRaidFruit()
     if okShop and type(shop) == "table" then
         for _, item in pairs(shop) do
             if type(item) == "table" and type(item.Name) == "string" then
-                local price = tonumber(item.Price)
-                if price then
-                    priceByName[NormalizeFruitName(item.Name)] = price
-                end
+                local p = tonumber(item.Price)
+                if p then priceByName[NormalizeFruitName(item.Name)] = p end
             end
         end
     end
 
-    local candidates = {}
+    local candidates, inventoryPreview = {}, {}
+    local entryCount, namedCount = 0, 0
     for _, item in pairs(stored) do
-        if type(item) == "table" and type(item.Name) == "string" then
-            local name = item.Name
-            local price = tonumber(item.Price) or priceByName[NormalizeFruitName(name)]
-            local category = string.lower(tostring(item.Type or item.Category or item.Rarity or ""))
-            local isSkin = item.IsSkin == true or item.Skin == true
-                or category:find("skin", 1, true) ~= nil
-                or string.lower(name):find("skin", 1, true) ~= nil
-            if price and price < RAID_FRUIT_MAX_PRICE and not isSkin then
-                table.insert(candidates, { Name = name, Price = price })
+        if type(item) == "table" then
+            entryCount += 1
+            local name = item.Name or item.name or item.FruitName
+            if type(name) == "string" and name ~= "" then
+                namedCount += 1
+                local normalizedName = NormalizeFruitName(name)
+                local price = tonumber(item.Price or item.price)
+                    or priceByName[normalizedName]
+                    or RAID_FRUIT_FALLBACK_PRICES[normalizedName]
+                local category = string.lower(tostring(item.Type or item.Category or item.Rarity or ""))
+                local isSkin = item.IsSkin == true or item.Skin == true
+                    or category:find("skin", 1, true) ~= nil
+                    or string.lower(name):find("skin", 1, true) ~= nil
+                local count = item.Count or item.count or item.Amount or item.amount
+                inventoryPreview[#inventoryPreview + 1] = name .. " (price=" .. tostring(price or "unknown")
+                    .. ", count=" .. tostring(count or "?") .. ")"
+                if price and price < RAID_FRUIT_MAX_PRICE and not isSkin then
+                    candidates[#candidates + 1] = { Name = name, Price = price }
+                end
             end
         end
     end
@@ -1727,44 +1759,72 @@ local function LoadCheapestRaidFruit()
     end)
 
     if #candidates == 0 then
+        local preview = #inventoryPreview > 0 and table.concat(inventoryPreview, " | ", 1, math.min(4, #inventoryPreview))
+            or "no entries with a Name field"
         WindUI:Notify({
-            Title = "Raid Chip",
-            Content = "No stored fruit below 1,000,000 Beli was found.",
-            Duration = 4
+            Title = "Raid Unstore Diagnostic",
+            Content = "Stored rows=" .. tostring(entryCount) .. ", named=" .. tostring(namedCount)
+                .. ". No priced fruit below 1m. " .. preview,
+            Duration = 8
         })
         return false
     end
 
-    -- Load exactly one stored copy. Snapshot first so a fruit already in the
-    -- Backpack/Character cannot be mistaken for the result of this request.
     local candidate = candidates[1]
     local beforeTools = SnapshotPhysicalFruitTools()
+    WindUI:Notify({
+        Title = "Raid Unstore Diagnostic",
+        Content = "Trying stored fruit: " .. candidate.Name .. " (" .. tostring(candidate.Price) .. ")",
+        Duration = 4
+    })
+
+    -- The known server return value is important: false/nil means the server did
+    -- not accept the request, so do not proceed to the NPC payment step.
     local okLoad, response = pcall(function()
         return commF:InvokeServer("LoadFruit", candidate.Name)
     end)
     if not okLoad then
-        WindUI:Notify({ Title = "Raid Chip", Content = "LoadFruit request failed: " .. tostring(response), Duration = 4 })
+        WindUI:Notify({ Title = "Raid Unstore Diagnostic", Content = "LoadFruit remote error: " .. tostring(response), Duration = 7 })
         return false
     end
+    -- Some client builds return nil even when the server successfully performs
+    -- LoadFruit. Do not treat the return value alone as proof of failure; wait
+    -- for a fresh physical fruit Tool, which is the observable success signal.
 
-    local deadline = os.clock() + 5
+    -- Once LoadFruit has been invoked, find the newly-created physical fruit tool.
+    -- Compare identity first (never accept an item that existed before this request).
+    local deadline = os.clock() + 8
     repeat
         local tool = FindNewPhysicalFruitTool(candidate.Name, beforeTools)
         if tool then
             WindUI:Notify({
                 Title = "Raid Chip",
-                Content = "Unstored one " .. candidate.Name .. " (" .. tostring(candidate.Price) .. " Beli).",
-                Duration = 3
+                Content = "Unstored " .. candidate.Name .. " successfully. Preparing fruit payment.",
+                Duration = 4
             })
             return true, tool
         end
         task.wait(0.2)
     until os.clock() >= deadline
 
+    -- Give useful evidence if the server returned true but the client did not see
+    -- a matching new Tool. This distinguishes a server-side issue from detection.
+    local newNames = {}
+    for _, cont in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+        if cont then
+            for _, tool in ipairs(cont:GetChildren()) do
+                if tool:IsA("Tool") and not beforeTools[tool] then
+                    newNames[#newNames + 1] = tool.Name
+                end
+            end
+        end
+    end
     WindUI:Notify({
-        Title = "Raid Chip",
-        Content = "No NEW stored fruit appeared. Existing equipped/backpack fruits were ignored.",
-        Duration = 4
+        Title = "Raid Unstore Diagnostic",
+        Content = "No new fruit Tool after LoadFruit(" .. candidate.Name .. "). Response="
+            .. tostring(response) .. ". New tools: "
+            .. (#newNames > 0 and table.concat(newNames, ", ", 1, math.min(4, #newNames)) or "none"),
+        Duration = 8
     })
     return false
 end
@@ -1777,7 +1837,7 @@ local function EnsureRaidChip(allowUnstore)
     local commF = GetCommF()
     if not commF then return false end
 
-    if allowUnstore == nil then allowUnstore = true end
+    if allowUnstore == nil then allowUnstore = (_G.RaidAutoUnstoreBelow1m == true) end
     local paymentFruit
     if allowUnstore then
         -- Always select from the STORED inventory. Never reuse a physical fruit
@@ -1998,11 +2058,13 @@ end
 -- Keep buying chips separate from Auto Complete Raid. Auto Unstore only affects this path.
 task.spawn(function()
     while true do
-        if _G.RaidAutoBuyChip and not HasRaidChip() then
-            pcall(function() EnsureRaidChip(_G.RaidAutoUnstoreBelow1m == true) end)
-            -- With unstore enabled, retries are slow; every attempt reads stored inventory
-            -- and only equips a newly-created physical fruit tool from that request.
-            task.wait(_G.RaidAutoUnstoreBelow1m and 15 or 10)
+        -- Auto Unstore implies Auto Buy Chip. This also survives a stale toggle
+        -- callback/config state where the visual switch is on but its global is false.
+        local autoUnstore = (_G.RaidAutoUnstoreBelow1m == true)
+        local autoBuy = (_G.RaidAutoBuyChip == true) or autoUnstore
+        if autoBuy and not HasRaidChip() then
+            EnsureRaidChip(autoUnstore)
+            task.wait(autoUnstore and 15 or 10)
         else
             task.wait(0.8)
         end
@@ -2104,16 +2166,32 @@ end)
 if _G.AutoFlee then StartAutoFlee() end
 
 -- Raid category matching the requested Raid Menu layout.
+-- Auto Unstore requires Auto Buy Chip, so keep both the UI and globals in sync.
+if _G.RaidAutoUnstoreBelow1m == true then
+    _G.RaidAutoBuyChip = true
+end
+local RaidAutoBuyChipToggle
+local RaidAutoUnstoreToggle
+
 RJR["Raid"]:Dropdown({
     Title = "Raid Chip",
     Values = { "Flame", "Ice", "Sand", "Dark", "Light", "Magma", "Quake", "Buddha", "Spider", "Phoenix", "Rumble", "Dough" },
     Value = ConfigGet("RaidChip") or "Flame",
     Callback = Bind("RaidChip")
 })
-CreateToggleWithHotkey(RJR["Raid"], {
+RaidAutoBuyChipToggle = CreateToggleWithHotkey(RJR["Raid"], {
     Title = "Auto Buy Chip",
     Value = ConfigGet("RaidAutoBuyChip"),
-    Callback = Bind("RaidAutoBuyChip")
+    Callback = function(v)
+        _G.RaidAutoBuyChip = v
+        if not v and _G.RaidAutoUnstoreBelow1m then
+            _G.RaidAutoUnstoreBelow1m = false
+            if RaidAutoUnstoreToggle then
+                pcall(function() RaidAutoUnstoreToggle:Set(false) end)
+            end
+        end
+        SaveConfiguration()
+    end
 }, "RaidAutoBuyChip")
 CreateToggleWithHotkey(RJR["Raid"], {
     Title = "Auto Complete Raid",
@@ -2133,20 +2211,25 @@ CreateToggleWithHotkey(RJR["Raid"], {
         SaveConfiguration()
     end
 }, "RaidInstantKill45")
-CreateToggleWithHotkey(RJR["Raid"], {
+RaidAutoUnstoreToggle = CreateToggleWithHotkey(RJR["Raid"], {
     Title = "Auto Unstore Below 1m Fruit",
-    Description = "Uses the cheapest stored fruit below 1m when Auto Buy Chip is enabled; skips skins.",
+    Description = "Uses the cheapest stored fruit below 1m for chip payment; skips skins.",
     Value = ConfigGet("RaidAutoUnstoreBelow1m"),
     Callback = function(v)
         _G.RaidAutoUnstoreBelow1m = v
-        SaveConfiguration()
-        if v and not _G.RaidAutoBuyChip then
+        if v then
+            -- Enabling this option automatically enables its required parent option.
+            _G.RaidAutoBuyChip = true
+            if RaidAutoBuyChipToggle then
+                pcall(function() RaidAutoBuyChipToggle:Set(true) end)
+            end
             WindUI:Notify({
                 Title = "Raid",
-                Content = "Enable Auto Buy Chip too to unstore fruits for chip payment.",
+                Content = "Auto Unstore enabled. Auto Buy Chip is ON.",
                 Duration = 4
             })
         end
+        SaveConfiguration()
     end
 }, "RaidAutoUnstoreBelow1m")
 CreateToggleWithHotkey(RJR["Raid"], {
