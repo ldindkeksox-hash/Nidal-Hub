@@ -4558,6 +4558,8 @@ SpawnTracked(function()
         controllerGeneration = controllerGeneration + 1
         ReleaseBoatKeys()
         ReleaseSeaFlight()
+        -- Always cancel an active raid/Bone tween when the hub is reloaded.
+        pcall(ClearRaidFlight)
         if type(previousCleanup) == "function" then pcall(previousCleanup) end
     end
 
