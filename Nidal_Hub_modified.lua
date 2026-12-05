@@ -2731,10 +2731,26 @@ local function StartRaidFarmLoop()
                     local mainGui = playerGui and playerGui:FindFirstChild("Main")
                     local raidTimer = mainGui and mainGui:FindFirstChild("Timer")
                     local timerVisible = raidTimer and raidTimer:IsA("GuiObject") and raidTimer.Visible
-                    local arrivedInRaid = teleportedDistance >= 300
-                        and timerVisible == true
+                    -- The raid map can place Island 1 closer than 300 studs
+                    -- to the summon pad, so distance-from-origin alone is not a
+                    -- reliable arrival test. Also check proximity to any loaded
+                    -- raid island marker while the raid timer is visible.
+                    local nearestRaidIslandDistance = math.huge
+                    for islandNumber = 1, 5 do
+                        local raidIsland = GetRaidIslandByIndex(islandNumber)
+                        local raidIslandCFrame = GetRaidIslandCFrame(raidIsland)
+                        if raidIslandCFrame then
+                            local distance = (root.Position - raidIslandCFrame.Position).Magnitude
+                            if distance < nearestRaidIslandDistance then
+                                nearestRaidIslandDistance = distance
+                            end
+                        end
+                    end
+                    local arrivedNearRaidIsland = nearestRaidIslandDistance <= 1800
+                    local arrivedInRaid = timerVisible == true
                         and detectedIndex ~= nil
                         and detectedIsland ~= nil
+                        and (teleportedDistance >= 300 or arrivedNearRaidIsland)
 
                     if arrivedInRaid then
                         Runtime.RaidLaunchPending = false
@@ -3420,8 +3436,10 @@ end
 do
     local RaidBringMoverName = "NidalRaidBringPosition"
     local RaidBringMaxMobs = 12
-    local RaidBringPlayerRange = 475
-    local RaidBringAnchorRange = 520
+    -- Slightly larger than the original Bone zone scan so the current raid
+    -- island's wave can be gathered without reaching neighboring islands.
+    local RaidBringPlayerRange = 650
+    local RaidBringAnchorRange = 600
     local RaidBringScanDelay = 0.25
     local RaidBringWorkerDelay = 0.12
 
@@ -3503,7 +3521,11 @@ do
                             -- Never pull NPCs from a different raid island or
                             -- nearby overworld areas into the current raid wave.
                             local mobIslandIndex = GetRaidIslandIndexAtPosition(mobRoot.Position)
-                            if mobIslandIndex == activeIslandIndex then
+                            -- A nil island index can occur while a marker is
+                            -- streaming in; allow it only inside the tight player
+                            -- and anchor radii above. Explicit other-island matches
+                            -- remain excluded.
+                            if mobIslandIndex == activeIslandIndex or mobIslandIndex == nil then
                                 candidates[#candidates + 1] = {
                                     Model = model,
                                     Root = mobRoot,
