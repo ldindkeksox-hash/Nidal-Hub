@@ -2142,15 +2142,14 @@ IsRaidCurrentlyActive = function()
     end
 
     if nearestDistance <= 1800 then
-        if Runtime.RaidLaunchPending == true and Runtime.RaidLaunchOrigin then
-            Runtime.RaidSessionOrigin = Runtime.RaidLaunchOrigin
-            Runtime.RaidLaunchPending = false
-            Runtime.RaidLaunchOrigin = nil
-            Runtime.RaidLaunchRequestedAt = nil
+        -- While waiting for a summon teleport, stale island markers are not
+        -- proof that this character has entered the raid. The launch branch
+        -- above must first confirm real displacement (or the visible timer).
+        if Runtime.RaidLaunchPending ~= true then
+            Runtime.RaidSessionSeen = true
+            Runtime.RaidLastActiveAt = now
+            return true
         end
-        Runtime.RaidSessionSeen = true
-        Runtime.RaidLastActiveAt = now
-        return true
     end
 
     -- Some raid versions expose a dedicated RaidEnemies folder even when
@@ -2180,7 +2179,7 @@ IsRaidCurrentlyActive = function()
             if hasNearbyRaidNPC then break end
         end
     end
-    if hasNearbyRaidNPC then
+    if hasNearbyRaidNPC and Runtime.RaidLaunchPending ~= true then
         Runtime.RaidSessionSeen = true
         Runtime.RaidLastActiveAt = now
         return true
@@ -3047,7 +3046,7 @@ local function StartRaidFarmLoop()
                     local teleportedDistance = launchOrigin and (root.Position - launchOrigin).Magnitude or 0
                     local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
                     local mainGui = playerGui and playerGui:FindFirstChild("Main")
-                    local raidTimer = mainGui and mainGui:FindFirstChild("Timer")
+                    local raidTimer = playerGui and playerGui:FindFirstChild("Timer", true)
                     local timerVisible = raidTimer and raidTimer:IsA("GuiObject") and raidTimer.Visible
                     -- The first island can be relatively close to the summon point.
                     -- Confirm arrival from actual displacement before trusting markers.
@@ -3077,7 +3076,7 @@ local function StartRaidFarmLoop()
                         Runtime.RaidLaunchOrigin = nil
                         Runtime.RaidLaunchRequestedAt = nil
                         RaidNotifyLimited("raid-teleport-confirmed",
-                            "Raid teleport confirmed. Starting tween-based aerial Auto Raid.", 5)
+                            "Raid teleport confirmed. Starting constraint-based aerial Auto Raid.", 5)
                     else
                         ClearRaidFlight()
                         -- Do not let residual physics carry the character away
