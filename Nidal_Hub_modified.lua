@@ -464,7 +464,7 @@ function LDropdown(opts)
     return opts
 end
 _G.FOVMode = _G.SilentAimFOVMode or "Follow Mouse"
-local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/realkismile/RJRHub/refs/heads/main/UI"))()
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/ldindkeksox-hash/UI/refs/heads/main/ui.lua"))()
 
 -- Nidal Hub: thème sombre bleu nuit avec accents violet/cyan.
 -- Le thème est ajouté à WindUI pour conserver le sélecteur de thèmes existant.
