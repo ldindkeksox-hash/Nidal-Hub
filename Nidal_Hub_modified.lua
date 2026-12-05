@@ -3736,6 +3736,7 @@ SpawnTracked(function()
     local lastConflictNotice = 0
     local lastTargetNotice = 0
     local lastTargetNoticeName = nil
+    local lastInputWarningAt = 0
 
     local function ReleaseSeaFlight()
         Runtime.SeaEventAimTarget = nil
@@ -3813,7 +3814,10 @@ SpawnTracked(function()
                                     if TapSkill(keyName) then
                                         lastSkillAt = os.clock()
                                     else
-                                        SeaEventNotify("Sea Event", "L'envoi des touches de compétence n'est pas disponible dans cet executor.", 10)
+                                        if os.clock() - lastInputWarningAt >= 10 then
+                                            lastInputWarningAt = os.clock()
+                                            SeaEventNotify("Sea Event", "L'envoi des touches de compétence n'est pas disponible dans cet executor.", 10)
+                                        end
                                         lastSkillAt = os.clock() + 2
                                     end
                                 end
@@ -3866,7 +3870,10 @@ SpawnTracked(function()
                                 end
                                 if not VIM then
                                     ReleaseBoatKeys()
-                                    SeaEventNotify("Sea Event", "VirtualInputManager indisponible : Auto Boat ne peut pas piloter le siège avec les touches normales.", 12)
+                                    if os.clock() - lastInputWarningAt >= 10 then
+                                        lastInputWarningAt = os.clock()
+                                        SeaEventNotify("Sea Event", "VirtualInputManager indisponible : Auto Boat ne peut pas piloter le siège avec les touches normales.", 12)
+                                    end
                                 else
                                     SetBoatKey("W", true)
                                     local look = boatSeat.CFrame.LookVector
