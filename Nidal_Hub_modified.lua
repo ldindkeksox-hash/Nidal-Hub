@@ -912,6 +912,10 @@ local function GetTargets()
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local worldEnemies = worldOrigin and worldOrigin:FindFirstChild("Enemies")
     collect(worldEnemies, otherMobsWanted, boneOnly)
+    if RaidAttackEnabled() then
+        collect(Workspace:FindFirstChild("RaidEnemies"), true, false)
+        collect(worldOrigin and worldOrigin:FindFirstChild("RaidEnemies"), true, false)
+    end
     if _G.SeaEventAutoFight == true then
         collect(enemiesFolder, true, false, true)
         collect(worldEnemies, true, false, true)
@@ -2053,25 +2057,65 @@ IsRaidCurrentlyActive = function()
     local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
     local mainGui = playerGui and playerGui:FindFirstChild("Main")
     local timer = mainGui and mainGui:FindFirstChild("Timer")
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
 
-    -- Once the timer GUI exists, its visibility is the source of truth.
-    -- Island markers can remain in Workspace after the raid has ended.
-    if timer and timer:IsA("GuiObject") then
-        return timer.Visible == true
+    -- A completed raid sends the player back to the summon platform.
+    -- This check runs before marker proximity because old island models can linger.
+    if Runtime.RaidSessionOrigin and root
+        and (root.Position - Runtime.RaidSessionOrigin).Magnitude <= 350
+        and not (timer and timer:IsA("GuiObject") and timer.Visible) then
+        Runtime.RaidSessionSeen = false
+        Runtime.RaidLastActiveAt = nil
+        Runtime.RaidSessionOrigin = nil
+        return false
     end
 
-    -- Fallback only for clients where the timer GUI has not replicated yet.
-    -- Keep support for the five island markers during initial loading.
+    if timer and timer:IsA("GuiObject") and timer.Visible then
+        Runtime.RaidSessionSeen = true
+        Runtime.RaidLastActiveAt = os.clock()
+        return true
+    end
+
+    -- During wave transitions the timer can briefly hide. Keep the session alive
+    -- while the character remains near one of the raid island markers.
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
-    if locations then
+    local nearestDistance = math.huge
+    if locations and root then
         for index = 1, 5 do
-            if locations:FindFirstChild("Island " .. tostring(index)) then
-                return true
+            local island = locations:FindFirstChild("Island " .. tostring(index))
+            if island then
+                local ok, islandCFrame = pcall(function()
+                    if island:IsA("BasePart") then return island.CFrame end
+                    if island:IsA("Model") then return island:GetPivot() end
+                    return nil
+                end)
+                if ok and islandCFrame then
+                    local distance = (root.Position - islandCFrame.Position).Magnitude
+                    if distance < nearestDistance then
+                        nearestDistance = distance
+                    end
+                end
             end
         end
     end
 
+    if nearestDistance <= 1400 then
+        Runtime.RaidSessionSeen = true
+        Runtime.RaidLastActiveAt = os.clock()
+        return true
+    end
+
+    -- Small grace period for brief replication gaps when a marker streams out.
+    if Runtime.RaidSessionSeen and Runtime.RaidLastActiveAt
+        and os.clock() - Runtime.RaidLastActiveAt <= 1.75 then
+        return true
+    end
+
+    Runtime.RaidSessionSeen = false
+    Runtime.RaidLastActiveAt = nil
+    Runtime.RaidSessionOrigin = nil
     return false
 end
 
@@ -2365,6 +2409,7 @@ local raidFlightTargetModel = nil
 local raidFlightAnchor = nil
 
 local function ClearRaidFlight()
+    if Runtime.ClearRaidTween then pcall(Runtime.ClearRaidTween) end
     if raidFlightPosition then pcall(function() raidFlightPosition:Destroy() end) end
     if raidFlightOrientation then pcall(function() raidFlightOrientation:Destroy() end) end
     if raidFlightAttachment then pcall(function() raidFlightAttachment:Destroy() end) end
@@ -2506,6 +2551,150 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
     return positionMover, orientationMover
 end
 
+
+-- Tween-based flight adapted from the public RaidPos/topos pattern.
+-- A single cancellable tween is maintained; it is refreshed only when the target moves.
+do
+    local TweenService = game:GetService("TweenService")
+    local activeTween = nil
+    local activeRoot = nil
+    local activeHumanoid = nil
+    local originalAutoRotate = nil
+    local activeDestination = nil
+
+    local function ClearTweenFlight()
+        if activeTween then
+            pcall(function() activeTween:Cancel() end)
+        end
+        if activeRoot and activeRoot.Parent then
+            pcall(function()
+                activeRoot.AssemblyLinearVelocity = Vector3.zero
+                activeRoot.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+        if activeHumanoid and activeHumanoid.Parent and originalAutoRotate ~= nil then
+            pcall(function() activeHumanoid.AutoRotate = originalAutoRotate end)
+        end
+        activeTween = nil
+        activeRoot = nil
+        activeHumanoid = nil
+        originalAutoRotate = nil
+        activeDestination = nil
+    end
+
+    Runtime.ClearRaidTween = ClearTweenFlight
+
+    Runtime.SetRaidTweenPosition = function(root, targetPosition, lookAtPosition)
+        if not (root and root.Parent) or typeof(targetPosition) ~= "Vector3" then
+            return false
+        end
+
+        if activeRoot ~= root then
+            ClearTweenFlight()
+            -- Remove any leftover Align movers from an earlier execution.
+            ClearRaidFlight()
+            activeRoot = root
+            local character = LocalPlayer.Character
+            activeHumanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if activeHumanoid then
+                originalAutoRotate = activeHumanoid.AutoRotate
+                activeHumanoid.AutoRotate = false
+            end
+        end
+
+        local flatLook
+        if typeof(lookAtPosition) == "Vector3" then
+            flatLook = Vector3.new(
+                lookAtPosition.X - targetPosition.X,
+                0,
+                lookAtPosition.Z - targetPosition.Z
+            )
+        end
+        if not flatLook or flatLook.Magnitude < 0.05 then
+            local look = root.CFrame.LookVector
+            flatLook = Vector3.new(look.X, 0, look.Z)
+        end
+
+        local goalCFrame = targetPosition
+        if flatLook.Magnitude >= 0.05 then
+            goalCFrame = CFrame.lookAt(targetPosition, targetPosition + flatLook)
+        else
+            goalCFrame = CFrame.new(targetPosition)
+        end
+
+        local distance = (root.Position - targetPosition).Magnitude
+        if distance <= 2.5 then
+            if activeTween then
+                pcall(function() activeTween:Cancel() end)
+                activeTween = nil
+            end
+            activeDestination = targetPosition
+            pcall(function()
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            end)
+            return true
+        end
+
+        local destinationChanged = not activeDestination
+            or (targetPosition - activeDestination).Magnitude >= 6
+        local tweenPlaying = activeTween
+            and activeTween.PlaybackState == Enum.PlaybackState.Playing
+        if tweenPlaying and not destinationChanged then
+            return true
+        end
+
+        if activeTween then
+            pcall(function() activeTween:Cancel() end)
+            activeTween = nil
+        end
+
+        -- Linear travel speeds based on the distance tiers used by public topos systems.
+        local speed = 300
+        if distance < 25 then
+            speed = 180
+        elseif distance < 50 then
+            speed = 220
+        elseif distance < 150 then
+            speed = 260
+        elseif distance < 500 then
+            speed = 300
+        elseif distance < 1000 then
+            speed = 275
+        else
+            speed = 250
+        end
+        local duration = math.max(distance / speed, 0.12)
+
+        local ok, tween = pcall(function()
+            return TweenService:Create(
+                root,
+                TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
+                { CFrame = goalCFrame }
+            )
+        end)
+        if not ok or not tween then
+            RaidNotifyLimited("raid-tween-error",
+                "Impossible de créer le déplacement aérien Tween : " .. tostring(tween), 8)
+            return false
+        end
+
+        activeTween = tween
+        activeDestination = targetPosition
+        tween.Completed:Connect(function()
+            if activeTween == tween and activeRoot == root and root.Parent then
+                activeTween = nil
+                pcall(function()
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.AssemblyAngularVelocity = Vector3.zero
+                end)
+            end
+        end)
+        tween:Play()
+        return true
+    end
+end
+
 local function GetRaidIslandByIndex(index)
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
@@ -2645,14 +2834,17 @@ local function StartAutoBoneLoop()
                     CurrentBoneFarmTarget = nil
                     task.wait(0.5)
                 else
-                    local positionMover, orientationMover = EnsureRaidFlight(root)
-                    if positionMover and orientationMover then
+                    if Runtime.SetRaidTweenPosition then
                         local target = GetNearestBoneEnemy(root)
                         CurrentBoneFarmTarget = target
                         if target then
-                            -- Auto Bone follows the nearest living Haunted Castle target.
-                            -- The Bone Bring Mob option uses this live target as its zone anchor.
-                            SetRaidFlightTarget(root, target.Model, target.Root, 26)
+                            -- Auto Bone uses the same steady tween hover as Auto Raid.
+                            -- The Bring system keeps the rest of the group clustered below.
+                            Runtime.SetRaidTweenPosition(
+                                root,
+                                target.Root.Position + Vector3.new(0, 25, 0),
+                                target.Root.Position
+                            )
                             local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
                             if not tool then
                                 RaidNotifyLimited("bone-no-tool", "NPC détectés, mais aucune arme ou style de combat n'est équipé.", 12)
@@ -2660,7 +2852,11 @@ local function StartAutoBoneLoop()
                             RaidNotifyLimited("bone-target", "Auto Bone : zone " .. target.Model.Name, 5)
                         else
                             CurrentBoneFarmTarget = nil
-                            SetRaidFlightTarget(root, nil, nil, 12, root.Position + Vector3.new(0, 12, 0))
+                            Runtime.SetRaidTweenPosition(
+                                root,
+                                root.Position + Vector3.new(0, 12, 0),
+                                nil
+                            )
                             RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté. Attente du respawn.", 12)
                         end
                     end
@@ -2694,6 +2890,15 @@ local function StartRaidFarmLoop()
         local lastKnownRaidIslandCFrame = nil
         local hadActiveRaid = false
         local raidEndDampUntil = 0
+        local raidOrbitOffsets = {
+            Vector3.new(0, 25, 0),
+            Vector3.new(0, 25, -40),
+            Vector3.new(40, 25, 0),
+            Vector3.new(0, 25, 40),
+            Vector3.new(-40, 25, 0),
+        }
+        local raidOrbitIndex = 0
+        local raidOrbitNextAt = 0
 
         while RuntimeAlive() and (_G.RaidAutoComplete or _G.RaidInstantKill45) do
             local stepOk, stepError = pcall(function()
@@ -2761,18 +2966,26 @@ local function StartRaidFarmLoop()
                             end
                         end
                     end
-                    local arrivedNearRaidIsland = nearestRaidIslandDistance <= 1800
-                    local arrivedInRaid = timerVisible == true
-                        and detectedIndex ~= nil
+                    local launchElapsed = Runtime.RaidLaunchRequestedAt
+                        and (os.clock() - Runtime.RaidLaunchRequestedAt) or 0
+                    local arrivedNearRaidIsland = nearestRaidIslandDistance <= 900
+                    local arrivedInRaid = detectedIndex ~= nil
                         and detectedIsland ~= nil
-                        and (teleportedDistance >= 300 or arrivedNearRaidIsland)
+                        and (
+                            teleportedDistance >= 250
+                            or (timerVisible == true and teleportedDistance >= 80)
+                            or (arrivedNearRaidIsland and launchElapsed >= 1.2)
+                        )
 
                     if arrivedInRaid then
+                        Runtime.RaidSessionOrigin = launchOrigin
+                        Runtime.RaidSessionSeen = true
+                        Runtime.RaidLastActiveAt = os.clock()
                         Runtime.RaidLaunchPending = false
                         Runtime.RaidLaunchOrigin = nil
                         Runtime.RaidLaunchRequestedAt = nil
                         RaidNotifyLimited("raid-teleport-confirmed",
-                            "Raid teleport confirmed. Auto Raid movement is starting.", 5)
+                            "Raid teleport confirmed. Starting tween-based aerial Auto Raid.", 5)
                     else
                         ClearRaidFlight()
                         -- Do not let residual physics carry the character away
@@ -2825,11 +3038,16 @@ local function StartRaidFarmLoop()
                     return
                 end
 
-                local positionMover, orientationMover = EnsureRaidFlight(root)
-                if not (positionMover and orientationMover) then
+                if type(Runtime.SetRaidTweenPosition) ~= "function" then
                     task.wait(0.3)
                     return
                 end
+
+                if os.clock() >= raidOrbitNextAt then
+                    raidOrbitIndex = (raidOrbitIndex % #raidOrbitOffsets) + 1
+                    raidOrbitNextAt = os.clock() + 0.9
+                end
+                local raidOrbitOffset = raidOrbitOffsets[raidOrbitIndex]
 
                 if islandIndex and islandIndex ~= lastIslandIndex then
                     lastIslandIndex = islandIndex
@@ -2851,9 +3069,10 @@ local function StartRaidFarmLoop()
                             .. (targetIslandIndex and (" | Île " .. tostring(targetIslandIndex)) or ""), 4)
                     end
 
-                    -- Track the nearest living NPC; after it dies, the next loop
-                    -- reacquires the next living NPC automatically.
-                    SetRaidFlightTarget(root, target.Model, target.Root, 26)
+                    -- Hover above the active NPC group and cycle through five
+                    -- nearby positions so incoming attacks do not target one fixed point.
+                    local hoverPosition = target.Root.Position + raidOrbitOffset
+                    Runtime.SetRaidTweenPosition(root, hoverPosition, target.Root.Position)
                     task.wait(0.10)
                 else
                     lastTargetName = nil
@@ -2863,22 +3082,19 @@ local function StartRaidFarmLoop()
                     -- highest marker; never guess Island N+1, because it may not
                     -- exist yet and guessing caused the previous stuck behavior.
                     if islandIndex and islandCFrame then
-                        -- Route to the latest unlocked island marker, including
-                        -- its cached CFrame if the marker temporarily streams out.
-                        -- Use the same compact overhead position used by proven
-                        -- public raid examples; a forward offset can put the player
-                        -- outside the island footprint while waiting for the next wave.
-                        local islandWaypoint = islandCFrame:PointToWorldSpace(Vector3.new(0, 26, 0))
-                        SetRaidFlightTarget(root, island or ("Island " .. tostring(islandIndex)), nil, 26, islandWaypoint)
+                        -- Stay above the unlocked island using the same five-point
+                        -- overhead pattern while the next wave is loading.
+                        local islandWaypoint = islandCFrame:PointToWorldSpace(raidOrbitOffset)
+                        Runtime.SetRaidTweenPosition(root, islandWaypoint, islandCFrame.Position)
                         RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
                     elseif islandIndex then
-                        SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
+                        Runtime.SetRaidTweenPosition(root, root.Position + Vector3.new(0, 25, 0), nil)
                         RaidNotifyLimited("island-position-missing", "Marqueur de l'île " .. tostring(islandIndex) .. " détecté, mais son point de déplacement est introuvable.", 8)
                     elseif raidProgressIndex > 0 and raidProgressIndex < 5 then
-                        SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
+                        Runtime.SetRaidTweenPosition(root, root.Position + Vector3.new(0, 25, 0), nil)
                         RaidNotifyLimited("waiting-island-marker", "En attente du marqueur de l'île suivante après l'île " .. tostring(raidProgressIndex) .. "...", 8)
                     else
-                        SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
+                        Runtime.SetRaidTweenPosition(root, root.Position + Vector3.new(0, 25, 0), nil)
                         RaidNotifyLimited("waiting-first-island", "En attente du chargement du premier marqueur d'île du raid...", 8)
                     end
                     task.wait(0.3)
@@ -3062,6 +3278,9 @@ CreateToggleWithHotkey(RJR["Raid"], {
             Runtime.RaidLaunchPending = false
             Runtime.RaidLaunchOrigin = nil
             Runtime.RaidLaunchRequestedAt = nil
+            Runtime.RaidSessionOrigin = nil
+            Runtime.RaidSessionSeen = false
+            Runtime.RaidLastActiveAt = nil
             if Runtime.StopRaidBring then Runtime.StopRaidBring() end
         end
         UpdateRaidNoclip()
