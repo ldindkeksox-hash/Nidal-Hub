@@ -3958,7 +3958,7 @@ SpawnTracked(function()
         Min = 1000,
         Max = 15000,
         Default = tonumber(ConfigGet("SeaEventRouteDistance")) or 8000,
-        Rounding = 500,
+        Step = 500,
         Callback = function(value)
             _G.SeaEventRouteDistance = value
             SaveConfiguration()
