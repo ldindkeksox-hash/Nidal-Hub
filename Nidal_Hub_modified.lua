@@ -1755,7 +1755,9 @@ local raidChipRequestBusy = false
 local raidChipHoldUntil = 0
 local function EnsureRaidChip(allowUnstore)
     if HasRaidChip() then return true end
-    if (IsRaidCurrentlyActive and IsRaidCurrentlyActive()) or os.clock() < raidChipHoldUntil then
+    if Runtime.RaidLaunchPending == true or Runtime.RaidSessionSeen == true
+        or (IsRaidCurrentlyActive and IsRaidCurrentlyActive())
+        or os.clock() < raidChipHoldUntil then
         return false
     end
     if raidChipRequestBusy then return false end
@@ -2056,29 +2058,66 @@ local autoRaidLaunchThread = nil
 IsRaidCurrentlyActive = function()
     local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
     local mainGui = playerGui and playerGui:FindFirstChild("Main")
-    local timer = mainGui and mainGui:FindFirstChild("Timer")
+    -- Some UI versions nest Timer one level deeper; search descendants.
+    local timer = mainGui and mainGui:FindFirstChild("Timer", true)
+    local timerVisible = timer and timer:IsA("GuiObject") and timer.Visible == true
     local character = LocalPlayer.Character
     local root = character and character:FindFirstChild("HumanoidRootPart")
+    local now = os.clock()
 
-    -- A completed raid sends the player back to the summon platform.
-    -- This check runs before marker proximity because old island models can linger.
-    if Runtime.RaidSessionOrigin and root
-        and (root.Position - Runtime.RaidSessionOrigin).Magnitude <= 75
-        and not (timer and timer:IsA("GuiObject") and timer.Visible) then
-        Runtime.RaidSessionSeen = false
-        Runtime.RaidLastActiveAt = nil
-        Runtime.RaidSessionOrigin = nil
-        return false
-    end
-
-    if timer and timer:IsA("GuiObject") and timer.Visible then
+    -- A visible raid timer is the strongest signal. If the hub launched the
+    -- raid, remember the Castle pad so we can detect the return even if the
+    -- timer briefly disappears during a wave transition.
+    if timerVisible then
+        if Runtime.RaidLaunchPending == true and Runtime.RaidLaunchOrigin then
+            Runtime.RaidSessionOrigin = Runtime.RaidLaunchOrigin
+            Runtime.RaidLaunchPending = false
+            Runtime.RaidLaunchOrigin = nil
+            Runtime.RaidLaunchRequestedAt = nil
+        end
         Runtime.RaidSessionSeen = true
-        Runtime.RaidLastActiveAt = os.clock()
+        Runtime.RaidLastActiveAt = now
         return true
     end
 
-    -- During wave transitions the timer can briefly hide. Keep the session alive
-    -- while the character remains near one of the raid island markers.
+    -- Confirm entry from the actual server teleport, without requiring island
+    -- markers to replicate first. This also protects the chip/fruit purchase loop.
+    if Runtime.RaidLaunchPending == true and Runtime.RaidLaunchOrigin and root then
+        local launchDistance = (root.Position - Runtime.RaidLaunchOrigin).Magnitude
+        local launchAge = Runtime.RaidLaunchRequestedAt
+            and (now - Runtime.RaidLaunchRequestedAt) or 0
+        if launchDistance >= 80 and (launchAge == 0 or launchAge <= 90) then
+            Runtime.RaidSessionOrigin = Runtime.RaidLaunchOrigin
+            Runtime.RaidSessionSeen = true
+            Runtime.RaidLastActiveAt = now
+            Runtime.RaidLaunchPending = false
+            Runtime.RaidLaunchOrigin = nil
+            Runtime.RaidLaunchRequestedAt = nil
+            return true
+        end
+    end
+
+    -- Once the server has moved us away from the Castle summon point, keep the
+    -- session active until the server returns us near that same point.
+    if Runtime.RaidSessionSeen == true and Runtime.RaidSessionOrigin and root then
+        local distanceFromSummonPad = (root.Position - Runtime.RaidSessionOrigin).Magnitude
+        if distanceFromSummonPad > 75 then
+            Runtime.RaidLastActiveAt = now
+            return true
+        end
+
+        -- Returned to the summon point with no visible timer: the raid ended.
+        Runtime.RaidSessionSeen = false
+        Runtime.RaidLastActiveAt = nil
+        Runtime.RaidSessionOrigin = nil
+        Runtime.RaidLaunchPending = false
+        Runtime.RaidLaunchOrigin = nil
+        Runtime.RaidLaunchRequestedAt = nil
+        return false
+    end
+
+    -- During wave transitions, use all loaded island markers. The marker may
+    -- stream out briefly, so retain the last confirmation for a short grace.
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
     local nearestDistance = math.huge
@@ -2089,7 +2128,8 @@ IsRaidCurrentlyActive = function()
                 local ok, islandCFrame = pcall(function()
                     if island:IsA("BasePart") then return island.CFrame end
                     if island:IsA("Model") then return island:GetPivot() end
-                    return nil
+                    local part = island:FindFirstChildWhichIsA("BasePart", true)
+                    return part and part.CFrame or nil
                 end)
                 if ok and islandCFrame then
                     local distance = (root.Position - islandCFrame.Position).Magnitude
@@ -2101,15 +2141,53 @@ IsRaidCurrentlyActive = function()
         end
     end
 
-    if nearestDistance <= 1400 then
+    if nearestDistance <= 1800 then
+        if Runtime.RaidLaunchPending == true and Runtime.RaidLaunchOrigin then
+            Runtime.RaidSessionOrigin = Runtime.RaidLaunchOrigin
+            Runtime.RaidLaunchPending = false
+            Runtime.RaidLaunchOrigin = nil
+            Runtime.RaidLaunchRequestedAt = nil
+        end
         Runtime.RaidSessionSeen = true
-        Runtime.RaidLastActiveAt = os.clock()
+        Runtime.RaidLastActiveAt = now
         return true
     end
 
-    -- Small grace period for brief replication gaps when a marker streams out.
-    if Runtime.RaidSessionSeen and Runtime.RaidLastActiveAt
-        and os.clock() - Runtime.RaidLastActiveAt <= 1.75 then
+    -- Some raid versions expose a dedicated RaidEnemies folder even when
+    -- Locations has not replicated yet. Trust nearby living NPCs in that folder.
+    local raidContainers = {}
+    local workspaceRaidEnemies = Workspace:FindFirstChild("RaidEnemies")
+    local originRaidEnemies = worldOrigin and worldOrigin:FindFirstChild("RaidEnemies")
+    if workspaceRaidEnemies then table.insert(raidContainers, workspaceRaidEnemies) end
+    if originRaidEnemies and originRaidEnemies ~= workspaceRaidEnemies then
+        table.insert(raidContainers, originRaidEnemies)
+    end
+    local hasNearbyRaidNPC = false
+    if root then
+        for _, container in ipairs(raidContainers) do
+            for _, model in ipairs(container:GetChildren()) do
+                if model:IsA("Model") then
+                    local enemyHumanoid = model:FindFirstChildOfClass("Humanoid")
+                    local enemyRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+                    if enemyHumanoid and enemyHumanoid.Health > 0
+                        and enemyRoot and enemyRoot:IsA("BasePart")
+                        and (enemyRoot.Position - root.Position).Magnitude <= 1800 then
+                        hasNearbyRaidNPC = true
+                        break
+                    end
+                end
+            end
+            if hasNearbyRaidNPC then break end
+        end
+    end
+    if hasNearbyRaidNPC then
+        Runtime.RaidSessionSeen = true
+        Runtime.RaidLastActiveAt = now
+        return true
+    end
+
+    if Runtime.RaidSessionSeen == true and Runtime.RaidLastActiveAt
+        and now - Runtime.RaidLastActiveAt <= 3 then
         return true
     end
 
@@ -2144,9 +2222,16 @@ local function StartAutoRaidLaunchLoop()
                 Runtime.RaidLaunchPending = false
                 Runtime.RaidLaunchOrigin = nil
                 Runtime.RaidLaunchRequestedAt = nil
+                Runtime.RaidSessionOrigin = nil
+                Runtime.RaidSessionSeen = false
+                Runtime.RaidLastActiveAt = nil
                 nextAttemptAt = os.clock() + 2
                 RaidNotifyLimited("raid-launch-not-confirmed",
-                    "The summon button was pressed, but the game did not confirm a raid. Check that you are on the yellow Castle platform and that the chip is unequipped.", 6)
+                    "Raid not confirmed after 30 seconds. No second fruit is used until this confirmation window expires.", 6)
+                task.wait(0.5)
+            elseif Runtime.RaidLaunchPending == true then
+                -- The chip may still be visible in Backpack while the server is
+                -- processing the summon. Never click a second time during this phase.
                 task.wait(0.5)
             elseif HasRaidChip() then
                 warnedNoChipOption = false
@@ -2156,8 +2241,8 @@ local function StartAutoRaidLaunchLoop()
                     nextAttemptAt = os.clock() + 12
                     local result = TriggerRaid()
                     if result == true then
-                        raidChipHoldUntil = os.clock() + 6
-                        pendingConfirmationUntil = os.clock() + 6
+                        raidChipHoldUntil = os.clock() + 35
+                        pendingConfirmationUntil = os.clock() + 30
                         WindUI:Notify({
                             Title = "Raid",
                             Content = "Summon button pressed. Verifying that the raid actually starts...",
@@ -2512,7 +2597,7 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
     orientationMover.Responsiveness = 32
 
     if targetRoot and targetRoot.Parent then
-        local desiredAnchor = targetRoot.Position + Vector3.new(0, height or 26, 0)
+        local desiredAnchor = fallbackPosition or (targetRoot.Position + Vector3.new(0, height or 26, 0))
         if raidFlightTargetModel ~= targetModel or not raidFlightAnchor then
             raidFlightTargetModel = targetModel
             raidFlightAnchor = desiredAnchor
@@ -2540,9 +2625,15 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
         local angularVelocity = root.AssemblyAngularVelocity
         root.AssemblyAngularVelocity = Vector3.new(0, angularVelocity.Y, 0)
     else
+        local desiredAnchor = fallbackPosition or (root.Position + Vector3.new(0, 8, 0))
         if raidFlightTargetModel ~= targetModel or not raidFlightAnchor then
             raidFlightTargetModel = targetModel
-            raidFlightAnchor = fallbackPosition or (root.Position + Vector3.new(0, 8, 0))
+            raidFlightAnchor = desiredAnchor
+        else
+            local anchorDelta = desiredAnchor - raidFlightAnchor
+            if anchorDelta.Magnitude > 0.75 then
+                raidFlightAnchor = raidFlightAnchor:Lerp(desiredAnchor, 0.28)
+            end
         end
         positionMover.Position = raidFlightAnchor
         local look = root.CFrame.LookVector
@@ -2837,16 +2928,18 @@ local function StartAutoBoneLoop()
                     CurrentBoneFarmTarget = nil
                     task.wait(0.5)
                 else
-                    if Runtime.SetRaidTweenPosition then
+                    if type(SetRaidFlightTarget) == "function" then
                         local target = GetNearestBoneEnemy(root)
                         CurrentBoneFarmTarget = target
                         if target then
                             -- Auto Bone uses the same steady tween hover as Auto Raid.
                             -- The Bring system keeps the rest of the group clustered below.
-                            Runtime.SetRaidTweenPosition(
+                            SetRaidFlightTarget(
                                 root,
-                                target.Root.Position + Vector3.new(0, 25, 0),
-                                target.Root.Position
+                                target.Model,
+                                target.Root,
+                                25,
+                                target.Root.Position + Vector3.new(0, 25, 0)
                             )
                             local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
                             if not tool then
@@ -2855,11 +2948,7 @@ local function StartAutoBoneLoop()
                             RaidNotifyLimited("bone-target", "Auto Bone : zone " .. target.Model.Name, 5)
                         else
                             CurrentBoneFarmTarget = nil
-                            Runtime.SetRaidTweenPosition(
-                                root,
-                                root.Position,
-                                nil
-                            )
+                            SetRaidFlightTarget(root, nil, nil, 25, root.Position)
                             RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté. Attente du respawn.", 12)
                         end
                     end
@@ -2948,6 +3037,12 @@ local function StartRaidFarmLoop()
                 -- island markers can appear before the server moves the player.
                 -- Stay still until a real character position change confirms arrival.
                 if Runtime.RaidLaunchPending == true then
+                    -- This recognizes a real server teleport even when the island
+                    -- marker or Timer GUI has not replicated yet.
+                    IsRaidCurrentlyActive()
+                end
+
+                if Runtime.RaidLaunchPending == true then
                     local launchOrigin = Runtime.RaidLaunchOrigin
                     local teleportedDistance = launchOrigin and (root.Position - launchOrigin).Magnitude or 0
                     local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
@@ -2970,13 +3065,9 @@ local function StartRaidFarmLoop()
                     local launchElapsed = Runtime.RaidLaunchRequestedAt
                         and (os.clock() - Runtime.RaidLaunchRequestedAt) or 0
                     local arrivedNearRaidIsland = nearestRaidIslandDistance <= 900
-                    local arrivedInRaid = detectedIndex ~= nil
-                        and detectedIsland ~= nil
-                        and (
-                            teleportedDistance >= 250
-                            or (timerVisible == true and teleportedDistance >= 80)
-                            or (arrivedNearRaidIsland and teleportedDistance >= 80 and launchElapsed >= 1.2)
-                        )
+                    local arrivedInRaid = (teleportedDistance >= 80 and launchElapsed >= 0.6)
+                        or (timerVisible == true and teleportedDistance >= 30)
+                        or (arrivedNearRaidIsland and teleportedDistance >= 30 and launchElapsed >= 0.8)
 
                     if arrivedInRaid then
                         Runtime.RaidSessionOrigin = launchOrigin
@@ -3039,7 +3130,7 @@ local function StartRaidFarmLoop()
                     return
                 end
 
-                if type(Runtime.SetRaidTweenPosition) ~= "function" then
+                if type(SetRaidFlightTarget) ~= "function" then
                     task.wait(0.3)
                     return
                 end
@@ -3073,7 +3164,7 @@ local function StartRaidFarmLoop()
                     -- Hover above the active NPC group and cycle through five
                     -- nearby positions so incoming attacks do not target one fixed point.
                     local hoverPosition = target.Root.Position + raidOrbitOffset
-                    Runtime.SetRaidTweenPosition(root, hoverPosition, target.Root.Position)
+                    SetRaidFlightTarget(root, target.Model, target.Root, 25, hoverPosition)
                     task.wait(0.10)
                 else
                     lastTargetName = nil
@@ -3086,16 +3177,16 @@ local function StartRaidFarmLoop()
                         -- Stay above the unlocked island using the same five-point
                         -- overhead pattern while the next wave is loading.
                         local islandWaypoint = islandCFrame:PointToWorldSpace(raidOrbitOffset)
-                        Runtime.SetRaidTweenPosition(root, islandWaypoint, islandCFrame.Position)
+                        SetRaidFlightTarget(root, nil, nil, 25, islandWaypoint)
                         RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
                     elseif islandIndex then
-                        Runtime.SetRaidTweenPosition(root, root.Position, nil)
+                        SetRaidFlightTarget(root, nil, nil, 25, root.Position)
                         RaidNotifyLimited("island-position-missing", "Marqueur de l'île " .. tostring(islandIndex) .. " détecté, mais son point de déplacement est introuvable.", 8)
                     elseif raidProgressIndex > 0 and raidProgressIndex < 5 then
-                        Runtime.SetRaidTweenPosition(root, root.Position, nil)
+                        SetRaidFlightTarget(root, nil, nil, 25, root.Position)
                         RaidNotifyLimited("waiting-island-marker", "En attente du marqueur de l'île suivante après l'île " .. tostring(raidProgressIndex) .. "...", 8)
                     else
-                        Runtime.SetRaidTweenPosition(root, root.Position, nil)
+                        SetRaidFlightTarget(root, nil, nil, 25, root.Position)
                         RaidNotifyLimited("waiting-first-island", "En attente du chargement du premier marqueur d'île du raid...", 8)
                     end
                     task.wait(0.3)
@@ -3136,9 +3227,13 @@ SpawnTracked(function()
         -- After the raid timer/island instance disappears, the next cycle can prepare
         -- exactly one chip for the next raid.
         local raidActive = IsRaidCurrentlyActive()
-        if raidActive then raidChipHoldUntil = 0 end
+        local launchProtected = Runtime.RaidLaunchPending == true or Runtime.RaidSessionSeen == true
+        if raidActive then
+            raidChipHoldUntil = 0
+            launchProtected = true
+        end
         local launchGrace = os.clock() < raidChipHoldUntil
-        if autoBuy and not raidActive and not launchGrace and not HasRaidChip() then
+        if autoBuy and not raidActive and not launchProtected and not launchGrace and not HasRaidChip() then
             EnsureRaidChip(autoUnstore)
             task.wait(autoUnstore and 15 or 10)
         else
