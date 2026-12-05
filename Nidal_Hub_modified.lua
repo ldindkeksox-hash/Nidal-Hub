@@ -1148,12 +1148,14 @@ local function GetTargets()
         end
     end
 
+    local seaEventOnly = _G.SeaEventAutoFight == true
     local boneOnly = _G.AutoBone == true and not (_G.FastAttackMobs == true or RaidAttackEnabled())
     local enemiesFolder = Workspace:FindFirstChild("Enemies")
-    collect(enemiesFolder, _G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone, boneOnly)
+    local otherMobsWanted = not seaEventOnly and (_G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone)
+    collect(enemiesFolder, otherMobsWanted, boneOnly)
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local worldEnemies = worldOrigin and worldOrigin:FindFirstChild("Enemies")
-    collect(worldEnemies, _G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone, boneOnly)
+    collect(worldEnemies, otherMobsWanted, boneOnly)
     if _G.SeaEventAutoFight == true then
         collect(enemiesFolder, true, false, true)
         collect(worldEnemies, true, false, true)
@@ -3717,6 +3719,7 @@ SpawnTracked(function()
 
     local function TapSkill(keyName)
         if not VIM then return false end
+        Runtime.SeaEventCurrentSkill = keyName
         local keyCode = Enum.KeyCode[keyName]
         if not keyCode then return false end
         local ok = pcall(function()
@@ -3730,6 +3733,9 @@ SpawnTracked(function()
     local controllerRunning = false
     local controllerGeneration = 0
     local seaNoclipActive = false
+    local lastConflictNotice = 0
+    local lastTargetNotice = 0
+    local lastTargetNoticeName = nil
 
     local function ReleaseSeaFlight()
         Runtime.SeaEventAimTarget = nil
@@ -3764,7 +3770,10 @@ SpawnTracked(function()
                     if conflict then
                         ReleaseBoatKeys()
                         ReleaseSeaFlight()
-                        SeaEventNotify("Sea Event", "Désactive Auto Bone, Auto Raid et Fly normal avant Auto Fight : ces fonctions partagent le déplacement du personnage.", 10)
+                        if os.clock() - lastConflictNotice >= 10 then
+                            lastConflictNotice = os.clock()
+                            SeaEventNotify("Sea Event", "Désactive Auto Bone, Auto Raid et Fly normal avant Auto Fight : ces fonctions partagent le déplacement du personnage.", 10)
+                        end
                     else
                         targets = GetSeaEventTargets()
                     end
@@ -3811,8 +3820,14 @@ SpawnTracked(function()
                             end
                         end
                     end
-                    SeaEventNotify("Sea Event", "Combat automatique : " .. tostring(target.Category) .. " | " .. tostring(target.Model.Name), 6)
+                    local targetLabel = tostring(target.Category) .. " | " .. tostring(target.Model.Name)
+                    if targetLabel ~= lastTargetNoticeName or os.clock() - lastTargetNotice >= 8 then
+                        lastTargetNoticeName = targetLabel
+                        lastTargetNotice = os.clock()
+                        SeaEventNotify("Sea Event", "Combat automatique : " .. targetLabel, 6)
+                    end
                 else
+                    lastTargetNoticeName = nil
                     ReleaseSeaFlight()
                     if _G.SeaEventAutoBoat == true then
                         local char = LocalPlayer.Character
@@ -4092,10 +4107,11 @@ local function IsSkillSelected(skillName)
 end
 local function IsCurrentSkillEnabled()
     if _G.SeaEventAutoFight == true then
+        local activeSkill = Runtime.SeaEventCurrentSkill or LastSkillPressed
         local selected = _G.SeaEventSkills
         if type(selected) == "table" then
             for _, skill in ipairs(selected) do
-                if skill == LastSkillPressed then return true end
+                if skill == activeSkill then return true end
             end
             return false
         end
@@ -6900,6 +6916,7 @@ local function FindTarget()
     if _G.SeaEventAutoFight == true then
         local seaTarget = Runtime.SeaEventAimTarget
         if seaTarget and seaTarget.Parent then return seaTarget end
+        return nil
     end
     local method = _G.SilentAimMethod or "鼠标最近的玩家"
     local allow360 = _G.SilentAim360 == true
