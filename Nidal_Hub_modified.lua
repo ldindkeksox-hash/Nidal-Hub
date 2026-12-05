@@ -2063,7 +2063,7 @@ IsRaidCurrentlyActive = function()
     -- A completed raid sends the player back to the summon platform.
     -- This check runs before marker proximity because old island models can linger.
     if Runtime.RaidSessionOrigin and root
-        and (root.Position - Runtime.RaidSessionOrigin).Magnitude <= 350
+        and (root.Position - Runtime.RaidSessionOrigin).Magnitude <= 75
         and not (timer and timer:IsA("GuiObject") and timer.Visible) then
         Runtime.RaidSessionSeen = false
         Runtime.RaidLastActiveAt = nil
@@ -2141,6 +2141,9 @@ local function StartAutoRaidLaunchLoop()
             elseif pendingConfirmationUntil > 0 and os.clock() >= pendingConfirmationUntil then
                 pendingConfirmationUntil = 0
                 raidChipHoldUntil = 0
+                Runtime.RaidLaunchPending = false
+                Runtime.RaidLaunchOrigin = nil
+                Runtime.RaidLaunchRequestedAt = nil
                 nextAttemptAt = os.clock() + 2
                 RaidNotifyLimited("raid-launch-not-confirmed",
                     "The summon button was pressed, but the game did not confirm a raid. Check that you are on the yellow Castle platform and that the chip is unequipped.", 6)
@@ -2854,7 +2857,7 @@ local function StartAutoBoneLoop()
                             CurrentBoneFarmTarget = nil
                             Runtime.SetRaidTweenPosition(
                                 root,
-                                root.Position + Vector3.new(0, 12, 0),
+                                root.Position,
                                 nil
                             )
                             RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté. Attente du respawn.", 12)
@@ -2951,10 +2954,8 @@ local function StartRaidFarmLoop()
                     local mainGui = playerGui and playerGui:FindFirstChild("Main")
                     local raidTimer = mainGui and mainGui:FindFirstChild("Timer")
                     local timerVisible = raidTimer and raidTimer:IsA("GuiObject") and raidTimer.Visible
-                    -- The raid map can place Island 1 closer than 300 studs
-                    -- to the summon pad, so distance-from-origin alone is not a
-                    -- reliable arrival test. Also check proximity to any loaded
-                    -- raid island marker while the raid timer is visible.
+                    -- The first island can be relatively close to the summon point.
+                    -- Confirm arrival from actual displacement before trusting markers.
                     local nearestRaidIslandDistance = math.huge
                     for islandNumber = 1, 5 do
                         local raidIsland = GetRaidIslandByIndex(islandNumber)
@@ -2974,7 +2975,7 @@ local function StartRaidFarmLoop()
                         and (
                             teleportedDistance >= 250
                             or (timerVisible == true and teleportedDistance >= 80)
-                            or (arrivedNearRaidIsland and launchElapsed >= 1.2)
+                            or (arrivedNearRaidIsland and teleportedDistance >= 80 and launchElapsed >= 1.2)
                         )
 
                     if arrivedInRaid then
@@ -3088,13 +3089,13 @@ local function StartRaidFarmLoop()
                         Runtime.SetRaidTweenPosition(root, islandWaypoint, islandCFrame.Position)
                         RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
                     elseif islandIndex then
-                        Runtime.SetRaidTweenPosition(root, root.Position + Vector3.new(0, 25, 0), nil)
+                        Runtime.SetRaidTweenPosition(root, root.Position, nil)
                         RaidNotifyLimited("island-position-missing", "Marqueur de l'île " .. tostring(islandIndex) .. " détecté, mais son point de déplacement est introuvable.", 8)
                     elseif raidProgressIndex > 0 and raidProgressIndex < 5 then
-                        Runtime.SetRaidTweenPosition(root, root.Position + Vector3.new(0, 25, 0), nil)
+                        Runtime.SetRaidTweenPosition(root, root.Position, nil)
                         RaidNotifyLimited("waiting-island-marker", "En attente du marqueur de l'île suivante après l'île " .. tostring(raidProgressIndex) .. "...", 8)
                     else
-                        Runtime.SetRaidTweenPosition(root, root.Position + Vector3.new(0, 25, 0), nil)
+                        Runtime.SetRaidTweenPosition(root, root.Position, nil)
                         RaidNotifyLimited("waiting-first-island", "En attente du chargement du premier marqueur d'île du raid...", 8)
                     end
                     task.wait(0.3)
