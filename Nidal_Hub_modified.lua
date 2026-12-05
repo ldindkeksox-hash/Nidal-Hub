@@ -2312,8 +2312,8 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
             orientationMover.CFrame = CFrame.lookAt(root.Position, flatTarget)
         end
     else
-        if raidFlightTargetModel ~= nil or not raidFlightAnchor then
-            raidFlightTargetModel = nil
+        if raidFlightTargetModel ~= targetModel or not raidFlightAnchor then
+            raidFlightTargetModel = targetModel
             raidFlightAnchor = fallbackPosition or (root.Position + Vector3.new(0, 8, 0))
         end
         positionMover.Position = raidFlightAnchor
