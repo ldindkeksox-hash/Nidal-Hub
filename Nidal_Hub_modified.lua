@@ -1807,6 +1807,43 @@ end
 local function FindRaidActivator(root)
     if not root then return nil, nil end
 
+    -- Prefer the exact current Castle on the Sea / Hot and Cold hierarchy.
+    -- Several other map objects can contain generic ClickDetectors, so a broad
+    -- first-match scan can otherwise select an unrelated interaction.
+    local preferredSummons = {}
+    if World3 then
+        local castle = root:FindFirstChild("Boat Castle", true)
+            or root:FindFirstChild("Castle on the Sea", true)
+        if castle then
+            local summon = castle:FindFirstChild("RaidSummon2", true)
+                or castle:FindFirstChild("RaidSummon", true)
+            if summon then preferredSummons[#preferredSummons + 1] = summon end
+        end
+    elseif World2 then
+        for _, areaName in ipairs({"Hot and Cold", "HotAndCold", "Laboratory", "CircleIsland"}) do
+            local area = root:FindFirstChild(areaName, true)
+            local summon = area and (area:FindFirstChild("RaidSummon2", true)
+                or area:FindFirstChild("RaidSummon", true))
+            if summon then preferredSummons[#preferredSummons + 1] = summon end
+        end
+    end
+
+    local function getInteraction(summon)
+        if not summon then return nil, nil end
+        local button = summon:FindFirstChild("Button", true) or summon
+        local main = button:FindFirstChild("Main", true) or button
+        local detector = main:FindFirstChildWhichIsA("ClickDetector", true)
+            or summon:FindFirstChildWhichIsA("ClickDetector", true)
+        local prompt = main:FindFirstChildWhichIsA("ProximityPrompt", true)
+            or summon:FindFirstChildWhichIsA("ProximityPrompt", true)
+        return detector, prompt
+    end
+
+    for _, summon in ipairs(preferredSummons) do
+        local detector, prompt = getInteraction(summon)
+        if detector or prompt then return detector, prompt end
+    end
+
     local candidates = {}
     if root.Name == "RaidSummon2" or root.Name == "RaidSummon" or root.Name == "RaidSummonButton" then
         candidates[#candidates + 1] = root
@@ -1816,8 +1853,6 @@ local function FindRaidActivator(root)
             candidates[#candidates + 1] = obj
         end
     end
-
-    -- Prefer the common current/legacy object name when multiple candidates exist.
     table.sort(candidates, function(a, b)
         local function rank(obj)
             if obj.Name == "RaidSummon2" then return 1 end
@@ -1826,17 +1861,9 @@ local function FindRaidActivator(root)
         end
         return rank(a) < rank(b)
     end)
-
     for _, summon in ipairs(candidates) do
-        local button = summon:FindFirstChild("Button", true) or summon
-        local main = button:FindFirstChild("Main", true) or button
-        local detector = main:FindFirstChildWhichIsA("ClickDetector", true)
-            or summon:FindFirstChildWhichIsA("ClickDetector", true)
-        local prompt = main:FindFirstChildWhichIsA("ProximityPrompt", true)
-            or summon:FindFirstChildWhichIsA("ProximityPrompt", true)
-        if detector or prompt then
-            return detector, prompt
-        end
+        local detector, prompt = getInteraction(summon)
+        if detector or prompt then return detector, prompt end
     end
     return nil, nil
 end
@@ -1893,9 +1920,15 @@ local function PositionOnThirdSeaRaidPlatform(map, detector)
 
     if not alreadyOnPlatform then
         root.CFrame = CFrame.new(topPosition, topPosition + root.CFrame.LookVector)
-        task.wait(0.25)
+        task.wait(0.45)
     end
-    return true
+
+    -- Confirm the character actually replicated onto the pad before activating
+    -- the server-side raid button. A successful local teleport alone is not enough.
+    local verifyLocal = platform.CFrame:PointToObjectSpace(root.Position)
+    return math.abs(verifyLocal.X) <= platform.Size.X * 0.5
+        and math.abs(verifyLocal.Z) <= platform.Size.Z * 0.5
+        and math.abs(verifyLocal.Y - platform.Size.Y * 0.5) <= 10
 end
 
 local function TriggerRaid()
@@ -1954,13 +1987,25 @@ local function TriggerRaid()
         task.wait(0.2)
     end
 
+    -- Verify the chip is in the Backpack, not still equipped. The game rejects
+    -- the start interaction if the host is holding the microchip.
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    local chipInBackpack = false
+    if backpack then
+        for _, item in ipairs(backpack:GetChildren()) do
+            if IsRaidChip(item) then chipInBackpack = true break end
+        end
+    end
+    if not chipInBackpack then return "chipequipped" end
+
     if detector and type(fireclickdetector) == "function" then
-        -- A zero distance bypasses executor-side ClickDetector distance checks;
-        -- the server still validates the actual raid-start requirements.
-        local ok = pcall(fireclickdetector, detector, 0)
+        -- Try the normal ClickDetector interaction first, then the explicit
+        -- zero-distance executor form as a compatibility fallback.
+        local ok = pcall(fireclickdetector, detector)
+        if not ok then
+            ok = pcall(fireclickdetector, detector, 0)
+        end
         if ok then return true end
-        local retryOk = pcall(fireclickdetector, detector)
-        if retryOk then return true end
     end
 
     if prompt and type(fireproximityprompt) == "function" then
@@ -2327,8 +2372,10 @@ local function EnsureRaidFlight(root)
         -- Faster travel between raid islands; MaxVelocity is the movement cap.
         alignPosition.MaxVelocity = 190
         alignPosition.Responsiveness = 100
-        alignPosition.ApplyAtCenterOfMass = false
-        alignPosition.RigidityEnabled = false
+        -- Apply lift at the assembly center to avoid attack animations/weapon
+        -- swings adding an off-center torque that makes the avatar pitch forward.
+        alignPosition.ApplyAtCenterOfMass = true
+        alignPosition.RigidityEnabled = true
         alignPosition.Parent = root
 
         local alignOrientation = Instance.new("AlignOrientation")
@@ -2338,8 +2385,8 @@ local function EnsureRaidFlight(root)
         alignOrientation.CFrame = root.CFrame
         alignOrientation.MaxTorque = 1000000000
         alignOrientation.MaxAngularVelocity = 150
-        alignOrientation.Responsiveness = 90
-        alignOrientation.RigidityEnabled = false
+        alignOrientation.Responsiveness = 200
+        alignOrientation.RigidityEnabled = true
         alignOrientation.Parent = root
         return att, alignPosition, alignOrientation
     end)
@@ -2377,7 +2424,16 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
         local flatTarget = Vector3.new(targetRoot.Position.X, root.Position.Y, targetRoot.Position.Z)
         if (flatTarget - root.Position).Magnitude > 0.05 then
             orientationMover.CFrame = CFrame.lookAt(root.Position, flatTarget)
+        else
+            local look = root.CFrame.LookVector
+            local flatLook = Vector3.new(look.X, 0, look.Z)
+            if flatLook.Magnitude > 0.05 then
+                orientationMover.CFrame = CFrame.lookAt(root.Position, root.Position + flatLook)
+            end
         end
+        -- Remove residual angular momentum so M1/skill animations cannot tilt
+        -- the whole avatar while the hover point remains fixed.
+        root.AssemblyAngularVelocity = Vector3.zero
     else
         if raidFlightTargetModel ~= targetModel or not raidFlightAnchor then
             raidFlightTargetModel = targetModel
