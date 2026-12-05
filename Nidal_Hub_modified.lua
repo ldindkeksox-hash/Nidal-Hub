@@ -3485,9 +3485,7 @@ end
 SpawnTracked(function()
     local EventOptions = {
         "Sea Beast", "Rumbling Waters", "Terrorshark", "Shark", "Piranha",
-        "Fish Crew Member", "Haunted Ship Raid", "Ship Raid",
-        "Rough Sea", "Treasure Island", "Haunted Shipwreck", "Mirage Island",
-        "Kitsune Island", "Prehistoric Island", "Frozen Dimension"
+        "Fish Crew Member", "Haunted Ship Raid", "Ship Raid"
     }
     local FightOptions = {
         "Sea Beast", "Rumbling Waters", "Terrorshark", "Shark", "Piranha",
@@ -3971,7 +3969,7 @@ SpawnTracked(function()
     RJR["Sea Event"]:Section({ Title = "Event Selection" })
     RJR["Sea Event"]:Dropdown({
         Title = "Skip Events",
-        Description = "Ces événements ne seront jamais interrompus pour le combat, même s'ils figurent dans Fight Events.",
+        Description = "Ignorer ces cibles marines ; Skip est prioritaire si un type est également sélectionné dans Fight Events.",
         Values = EventOptions,
         Value = type(ConfigGet("SeaEventSkipEvents")) == "table" and table.clone(ConfigGet("SeaEventSkipEvents")) or {},
         Multi = true,
