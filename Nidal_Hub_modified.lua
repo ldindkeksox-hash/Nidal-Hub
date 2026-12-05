@@ -1841,6 +1841,63 @@ local function FindRaidActivator(root)
     return nil, nil
 end
 
+local function FindThirdSeaRaidPlatform(map, detector)
+    local castle = map and (map:FindFirstChild("Boat Castle", true)
+        or map:FindFirstChild("Castle on the Sea", true))
+    if not castle then return nil end
+
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+
+    local buttonPart = detector and detector.Parent
+        and detector.Parent:FindFirstChildWhichIsA("BasePart", true)
+    local buttonPosition = buttonPart and buttonPart.Position or root.Position
+    local best, bestDistance = nil, math.huge
+
+    for _, part in ipairs(castle:GetDescendants()) do
+        if part:IsA("BasePart") and part.Transparency < 0.95
+            and part.Size.Y <= 8 and (part.Size.X * part.Size.Z) >= 64 then
+            local color = part.Color
+            local yellow = color.R >= 0.65 and color.G >= 0.55 and color.B <= 0.45
+            local namedPlatform = string.find(string.lower(part.Name), "platform", 1, true) ~= nil
+            if yellow or namedPlatform then
+                local distanceToButton = (part.Position - buttonPosition).Magnitude
+                local distanceToPlayer = (part.Position - root.Position).Magnitude
+                if distanceToButton <= 160 then
+                    local score = distanceToPlayer + distanceToButton * 0.15
+                    if score < bestDistance then
+                        best, bestDistance = part, score
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function PositionOnThirdSeaRaidPlatform(map, detector)
+    if not World3 then return true end
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+
+    local platform = FindThirdSeaRaidPlatform(map, detector)
+    if not platform then return false end
+
+    local topPosition = platform.Position + Vector3.new(0, platform.Size.Y * 0.5 + 3, 0)
+    local localPosition = platform.CFrame:PointToObjectSpace(root.Position)
+    local alreadyOnPlatform = math.abs(localPosition.X) <= platform.Size.X * 0.5
+        and math.abs(localPosition.Z) <= platform.Size.Z * 0.5
+        and math.abs(localPosition.Y - platform.Size.Y * 0.5) <= 8
+
+    if not alreadyOnPlatform then
+        root.CFrame = CFrame.new(topPosition, topPosition + root.CFrame.LookVector)
+        task.wait(0.25)
+    end
+    return true
+end
+
 local function TriggerRaid()
     local map = Workspace:FindFirstChild("Map")
     if not map then
@@ -1883,6 +1940,10 @@ local function TriggerRaid()
     if not detector and not prompt then
         -- Some map versions parent the interaction outside Workspace.Map.
         detector, prompt = FindRaidActivator(Workspace)
+    end
+
+    if World3 and not PositionOnThirdSeaRaidPlatform(map, detector) then
+        return "platformmissing"
     end
 
     -- The raid chip must be unequipped before pressing the summon button.
@@ -1991,6 +2052,12 @@ local function StartAutoRaidLaunchLoop()
                         WindUI:Notify({
                             Title = "Raid",
                             Content = "Button introuvable. Sea 2: ouvre le Laboratory de Hot and Cold avec Red-Blue-Green-Blue (mains vides), puis entre dans la salle de raid. Sea 3: va au Castle on the Sea. Le bouton n’est détectable que lorsque la salle est chargée.",
+                            Duration = 7
+                        })
+                    elseif result == "platformmissing" then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "Could not identify the yellow raid platform at Castle on the Sea. Stand on one of the yellow platforms and retry.",
                             Duration = 7
                         })
                     elseif result == "wrongsea" then
@@ -2260,7 +2327,7 @@ local function EnsureRaidFlight(root)
         -- Faster travel between raid islands; MaxVelocity is the movement cap.
         alignPosition.MaxVelocity = 190
         alignPosition.Responsiveness = 100
-        alignPosition.ApplyAtCenterOfMass = true
+        alignPosition.ApplyAtCenterOfMass = false
         alignPosition.RigidityEnabled = false
         alignPosition.Parent = root
 
@@ -2585,10 +2652,10 @@ local function StartRaidFarmLoop()
                             RaidNotifyLimited("island-position-missing", "Marqueur de l'île " .. tostring(islandIndex) .. " détecté, mais son point de déplacement est introuvable.", 8)
                         end
                     elseif raidProgressIndex > 0 and raidProgressIndex < 5 then
-                        positionMover.Position = root.Position + Vector3.new(0, 8, 0)
+                        SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
                         RaidNotifyLimited("waiting-island-marker", "En attente du marqueur de l'île suivante après l'île " .. tostring(raidProgressIndex) .. "...", 8)
                     else
-                        positionMover.Position = root.Position + Vector3.new(0, 8, 0)
+                        SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
                         RaidNotifyLimited("waiting-first-island", "En attente du chargement du premier marqueur d'île du raid...", 8)
                     end
                     task.wait(0.3)
