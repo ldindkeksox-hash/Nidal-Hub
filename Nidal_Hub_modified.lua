@@ -3001,12 +3001,13 @@ CreateToggleWithHotkey(RJR["Raid"], {
             Runtime.RaidLaunchPending = false
             Runtime.RaidLaunchOrigin = nil
             Runtime.RaidLaunchRequestedAt = nil
+            if Runtime.StopRaidBring then Runtime.StopRaidBring() end
         end
         UpdateRaidNoclip()
         if v then
             StartRaidFarmLoop()
             StartAutoRaidLaunchLoop()
-            RaidNotifyLimited("auto-complete-enabled", "Auto Complete activé. Le personnage suivra les ennemis et le noclip sera actif pendant l'Auto Raid. Équipe une arme et désactive Fly normal.", 2)
+            RaidNotifyLimited("auto-complete-enabled", "Auto Complete enabled. Raid Bring Mob and Raid Fast Attack will activate automatically after you enter the raid. Equip a weapon and disable normal Fly.", 4)
         end
         SaveConfiguration()
     end
@@ -3412,6 +3413,286 @@ do
     }, "BoneBringMobs")
 
     if _G.BoneBringMobs then StartBoneZoneBring() end
+end
+
+-- Raid Bring Mob: automatically groups nearby NPCs from the current raid island.
+-- This is intentionally separate from the Haunted Castle Bone Bring Mob system.
+do
+    local RaidBringMoverName = "NidalRaidBringPosition"
+    local RaidBringMaxMobs = 12
+    local RaidBringPlayerRange = 475
+    local RaidBringAnchorRange = 520
+    local RaidBringScanDelay = 0.25
+    local RaidBringWorkerDelay = 0.12
+
+    local RaidBringWorkers = {}
+    local RaidBringEnabled = false
+    local RaidBringIslandIndex = nil
+    local RaidBringAnchorModel = nil
+    local RaidBringAnchorCFrame = nil
+    local RaidBringLastSimulationUpdate = 0
+
+    local function GetRaidBringContainers()
+        local result, seen = {}, {}
+        local function add(container)
+            if container and not seen[container] then
+                seen[container] = true
+                result[#result + 1] = container
+            end
+        end
+        add(Workspace:FindFirstChild("Enemies"))
+        add(Workspace:FindFirstChild("RaidEnemies"))
+        local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+        if worldOrigin then
+            add(worldOrigin:FindFirstChild("Enemies"))
+            add(worldOrigin:FindFirstChild("RaidEnemies"))
+        end
+        return result
+    end
+
+    local function CleanupRaidBringJob(model, job)
+        if not job or job.Cleaned then return end
+        job.Cleaned = true
+        job.Done = true
+        pcall(function()
+            if job.Mover and job.Mover.Parent then job.Mover:Destroy() end
+        end)
+        pcall(function()
+            if job.Root and job.Root.Parent then
+                job.Root.CanCollide = job.OriginalCanCollide
+            end
+        end)
+        if model and RaidBringWorkers[model] == job then
+            RaidBringWorkers[model] = nil
+        end
+    end
+
+    local function ClearRaidBringWorkers()
+        for model, job in pairs(RaidBringWorkers) do
+            CleanupRaidBringJob(model, job)
+        end
+    end
+
+    local function UpdateRaidBringSimulationRadius()
+        local now = os.clock()
+        if now - RaidBringLastSimulationUpdate < 3 then return end
+        RaidBringLastSimulationUpdate = now
+        if type(sethiddenproperty) == "function" then
+            pcall(function()
+                sethiddenproperty(LocalPlayer, "SimulationRadius", 112412400000)
+                sethiddenproperty(LocalPlayer, "MaxSimulationRadius", 112412400000)
+            end)
+        end
+    end
+
+    local function GetRaidBringCandidates(playerRoot, anchorPosition, activeIslandIndex, anchorModel)
+        local candidates, seen = {}, {}
+        for _, container in ipairs(GetRaidBringContainers()) do
+            for _, model in ipairs(container:GetChildren()) do
+                if model:IsA("Model") and model ~= anchorModel and not seen[model]
+                    and not RaidBringWorkers[model] then
+                    seen[model] = true
+                    local humanoid = model:FindFirstChildOfClass("Humanoid")
+                    local mobRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+                    if humanoid and humanoid.Health > 0 and mobRoot and mobRoot:IsA("BasePart") then
+                        -- Never pull NPCs from a different raid island or from
+                        -- nearby overworld areas into the current raid wave.
+                        local mobIslandIndex = GetRaidIslandIndexAtPosition(mobRoot.Position)
+                        if mobIslandIndex == activeIslandIndex then
+                            local fromPlayer = (mobRoot.Position - playerRoot.Position).Magnitude
+                            local fromAnchor = (mobRoot.Position - anchorPosition).Magnitude
+                            if fromPlayer <= RaidBringPlayerRange and fromAnchor <= RaidBringAnchorRange then
+                                candidates[#candidates + 1] = {
+                                    Model = model,
+                                    Root = mobRoot,
+                                    Humanoid = humanoid,
+                                    Distance = fromAnchor,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(candidates, function(a, b)
+            return a.Distance < b.Distance
+        end)
+        return candidates
+    end
+
+    local function GetRaidBringOffset(slot)
+        local angle = ((slot - 1) % 8) * (math.pi * 2 / 8)
+        local ring = 4 + math.floor((slot - 1) / 8) * 2
+        return Vector3.new(math.cos(angle) * ring, 0, math.sin(angle) * ring)
+    end
+
+    local function StartRaidBringWorker(candidate, slot, islandIndex)
+        local model = candidate.Model
+        local root = candidate.Root
+        local humanoid = candidate.Humanoid
+        if RaidBringWorkers[model] or not (model.Parent and root.Parent and humanoid.Health > 0) then
+            return false
+        end
+
+        local mover
+        local createOK = pcall(function()
+            local staleMover = root:FindFirstChild(RaidBringMoverName)
+            if staleMover then staleMover:Destroy() end
+
+            mover = Instance.new("BodyPosition")
+            mover.Name = RaidBringMoverName
+            mover.MaxForce = Vector3.new(1000000000, 1000000000, 1000000000)
+            mover.P = 30000
+            mover.D = 3000
+            mover.Position = root.Position
+            mover.Parent = root
+        end)
+        if not createOK or not mover then
+            if mover then pcall(function() mover:Destroy() end) end
+            return false
+        end
+
+        local job = {
+            Root = root,
+            Humanoid = humanoid,
+            Mover = mover,
+            OriginalCanCollide = root.CanCollide,
+            Offset = GetRaidBringOffset(slot),
+            IslandIndex = islandIndex,
+            LastSnap = nil,
+            Done = false,
+            Cleaned = false,
+        }
+        RaidBringWorkers[model] = job
+        pcall(function() root.CanCollide = false end)
+
+        SpawnTracked(function()
+            while RuntimeAlive()
+                and RaidBringEnabled
+                and _G.RaidAutoComplete == true
+                and Runtime.RaidLaunchPending ~= true
+                and RaidBringIslandIndex == job.IslandIndex
+                and not job.Done
+                and model.Parent
+                and root.Parent
+                and humanoid.Parent
+                and humanoid.Health > 0 do
+
+                local anchorCFrame = RaidBringAnchorCFrame
+                if anchorCFrame then
+                    local destination = anchorCFrame.Position + job.Offset
+                    mover.Position = destination
+                    local distance = (root.Position - destination).Magnitude
+                    if distance <= 35 and (not job.LastSnap or (job.LastSnap - destination).Magnitude > 12) then
+                        -- One final correction once the NPC is already close.
+                        -- The mover handles the long approach; this avoids
+                        -- repeatedly rewriting the NPC's CFrame every frame.
+                        root.CFrame = CFrame.new(destination) * root.CFrame.Rotation
+                        job.LastSnap = destination
+                    end
+                    if root.CanCollide then root.CanCollide = false end
+                end
+                task.wait(RaidBringWorkerDelay)
+            end
+            CleanupRaidBringJob(model, job)
+        end)
+        return true
+    end
+
+    Runtime.StopRaidBring = function()
+        RaidBringEnabled = false
+        RaidBringIslandIndex = nil
+        RaidBringAnchorModel = nil
+        RaidBringAnchorCFrame = nil
+        ClearRaidBringWorkers()
+    end
+
+    Runtime.RaidBringIsActive = function()
+        return RaidBringEnabled
+    end
+
+    -- The controller is passive until Auto Complete Raid is enabled AND the
+    -- player is actually inside an active raid (not merely standing at summon).
+    SpawnTracked(function()
+        while RuntimeAlive() do
+            local character = LocalPlayer.Character
+            local playerRoot = character and character:FindFirstChild("HumanoidRootPart")
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local activeIslandIndex = GetActiveRaidIsland()
+            local shouldRun = _G.RaidAutoComplete == true
+                and Runtime.RaidLaunchPending ~= true
+                and IsRaidCurrentlyActive()
+                and _G.Fly ~= true
+                and playerRoot and humanoid and humanoid.Health > 0
+                and activeIslandIndex ~= nil
+
+            if shouldRun then
+                RaidBringEnabled = true
+                UpdateRaidBringSimulationRadius()
+
+                if RaidBringIslandIndex ~= activeIslandIndex then
+                    ClearRaidBringWorkers()
+                    RaidBringIslandIndex = activeIslandIndex
+                    RaidBringAnchorModel = nil
+                    RaidBringAnchorCFrame = nil
+                end
+
+                local target = GetNearestRaidEnemy(playerRoot, activeIslandIndex)
+                if target and target.Root and target.Root.Parent then
+                    if RaidBringAnchorModel ~= target.Model or not RaidBringAnchorCFrame
+                        or (RaidBringAnchorCFrame.Position - target.Root.Position).Magnitude > 25 then
+                        RaidBringAnchorModel = target.Model
+                        RaidBringAnchorCFrame = target.Root.CFrame
+                        -- Existing NPC workers read the shared anchor and follow
+                        -- it smoothly if the selected raid target changes.
+                    end
+
+                    local candidates = GetRaidBringCandidates(
+                        playerRoot,
+                        RaidBringAnchorCFrame.Position,
+                        activeIslandIndex,
+                        target.Model
+                    )
+                    local workerCount = 0
+                    for model, job in pairs(RaidBringWorkers) do
+                        if job and not job.Done and model.Parent then
+                            workerCount = workerCount + 1
+                        end
+                    end
+
+                    for index, candidate in ipairs(candidates) do
+                        if workerCount >= RaidBringMaxMobs then break end
+                        if StartRaidBringWorker(candidate, workerCount + 1, activeIslandIndex) then
+                            workerCount = workerCount + 1
+                        end
+                    end
+                else
+                    -- No living target on this island: release all movers until
+                    -- the next wave or island marker becomes available.
+                    ClearRaidBringWorkers()
+                    RaidBringAnchorModel = nil
+                    RaidBringAnchorCFrame = nil
+                end
+            else
+                if RaidBringEnabled or next(RaidBringWorkers) ~= nil then
+                    RaidBringEnabled = false
+                    ClearRaidBringWorkers()
+                    RaidBringIslandIndex = nil
+                    RaidBringAnchorModel = nil
+                    RaidBringAnchorCFrame = nil
+                end
+            end
+            task.wait(RaidBringScanDelay)
+        end
+
+        Runtime.StopRaidBring()
+    end)
+
+    local previousCleanup = Runtime.Cleanup
+    Runtime.Cleanup = function()
+        Runtime.StopRaidBring()
+        if type(previousCleanup) == "function" then pcall(previousCleanup) end
+    end
 end
 
 -- Haunted Castle Bone farm: independent from Raid settings.
