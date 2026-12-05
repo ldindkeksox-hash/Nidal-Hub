@@ -142,7 +142,7 @@ local Defaults = {
     RemoveLava              = false,
     RemoveFog               = false,
     ClickJump               = false,
-    BringMobs               = false,
+    BoneBringMobs           = false,
 
     TeleportOffsetX         = 0,
     TeleportOffsetY         = 0,
@@ -191,6 +191,9 @@ for key, defaultValue in pairs(Defaults) do
         _G[key] = defaultValue
     end
 end
+
+-- Retire the legacy Misc Bring Mob flag; the new zone-based toggle lives in Bone.
+_G.BringMobs = false
 
 -- Retire the Bone-category Bring NPC feature. This also asks a previous
 -- script instance to exit its old loop and clean up its active movers.
@@ -2582,6 +2585,10 @@ local function GetNearestBoneEnemy(root)
     return nearest, nearestDistance
 end
 
+-- Shared target so the Bone Bring Mob follows the exact zone Auto Bone is farming,
+-- instead of mistaking an older pulled NPC at a previous anchor for the current zone.
+local CurrentBoneFarmTarget = nil
+
 local BoneFarmThread = nil
 
 local function StartAutoBoneLoop()
@@ -2602,14 +2609,16 @@ local function StartAutoBoneLoop()
                 local root = char and char:FindFirstChild("HumanoidRootPart")
                 local hum = char and char:FindFirstChildOfClass("Humanoid")
                 if not (root and hum and hum.Health > 0) then
+                    CurrentBoneFarmTarget = nil
                     task.wait(0.5)
                 else
                     local positionMover, orientationMover = EnsureRaidFlight(root)
                     if positionMover and orientationMover then
                         local target = GetNearestBoneEnemy(root)
+                        CurrentBoneFarmTarget = target
                         if target then
-                            -- No separate Bone Bring NPC mode: Auto Bone follows the
-                            -- nearest living Haunted Castle target directly.
+                            -- Auto Bone follows the nearest living Haunted Castle target.
+                            -- The Bone Bring Mob option uses this live target as its zone anchor.
                             positionMover.Position = target.Root.Position + Vector3.new(0, 18, 0)
                             orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
                             local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
@@ -2618,6 +2627,7 @@ local function StartAutoBoneLoop()
                             end
                             RaidNotifyLimited("bone-target", "Auto Bone : zone " .. target.Model.Name, 5)
                         else
+                            CurrentBoneFarmTarget = nil
                             positionMover.Position = root.Position + Vector3.new(0, 12, 0)
                             RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté. Attente du respawn.", 12)
                         end
@@ -2626,6 +2636,7 @@ local function StartAutoBoneLoop()
                 end
             end
         end
+        CurrentBoneFarmTarget = nil
         if not (_G.RaidAutoComplete or _G.RaidInstantKill45) then ClearRaidFlight() end
         BoneFarmThread = nil
     end)
@@ -2633,6 +2644,7 @@ end
 
 local function StopAutoBoneLoop()
     _G.AutoBone = false
+    CurrentBoneFarmTarget = nil
     if not (_G.RaidAutoComplete or _G.RaidInstantKill45) then ClearRaidFlight() end
 end
 
@@ -2962,6 +2974,372 @@ CreateToggleWithHotkey(RJR["Raid"], {
     Value = ConfigGet("RaidAutoAwaken"),
     Callback = Bind("RaidAutoAwaken")
 }, "RaidAutoAwaken")
+
+-- Haunted Castle zone-based Bring Mob.
+-- Inspired by the event/tag architecture used in public Blox Fruits automation:
+-- cache one anchor per enemy type, mark only nearby models of that type, and
+-- create one mover worker when a model receives the private CollectionService tag.
+do
+    local CollectionService = game:GetService("CollectionService")
+    local BoneBringTag = "NidalBoneBringActiveV2"
+    local BoneBringMoverName = "NidalBoneBringPositionV2"
+    local BoneBringRange = 475
+    local BoneBringZoneRadius = 520
+    local BoneBringMaxPerZone = 10
+    local BoneBringScanDelay = 0.30
+    local BoneBringTagDelay = 0.10
+
+    local BoneBringGroups = {}
+    local BoneBringWorkers = {}
+    local BoneBringEnemyNames = {
+        ["Reborn Skeleton"] = true,
+        ["Living Zombie"] = true,
+        ["Demonic Soul"] = true,
+        ["Posessed Mummy"] = true,
+        ["Posessed Mummies"] = true,
+        ["Possessed Mummy"] = true,
+        ["Possessed Mummies"] = true,
+        ["Ghost"] = true,
+    }
+    local BoneBringAnchors = {}
+    local BoneBringEnabled = false
+    local BoneBringThread = nil
+    local BoneBringGeneration = 0
+    local BoneBringLastSimulationUpdate = 0
+    local BoneBringFolders = {}
+
+    local function GetBoneBringRoot(model)
+        return model and (model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart)
+    end
+
+    local function GetBoneBringHumanoid(model)
+        return model and model:FindFirstChildOfClass("Humanoid")
+    end
+
+    local function RegisterBoneBringModel(model)
+        if not (model and model:IsA("Model") and BoneBringEnemyNames[model.Name]) then return end
+        local group = BoneBringGroups[model.Name]
+        if not group then
+            group = {}
+            BoneBringGroups[model.Name] = group
+        end
+        if not table.find(group, model) then
+            group[#group + 1] = model
+        end
+    end
+
+    local function UnregisterBoneBringModel(model)
+        local group = model and BoneBringGroups[model.Name]
+        if group then
+            local index = table.find(group, model)
+            if index then table.remove(group, index) end
+        end
+        local job = model and BoneBringWorkers[model]
+        if job then
+            job.Done = true
+        end
+    end
+
+    local function AddBoneBringFolder(folder)
+        if not folder or BoneBringFolders[folder] then return end
+        BoneBringFolders[folder] = true
+        for _, child in ipairs(folder:GetChildren()) do
+            RegisterBoneBringModel(child)
+        end
+        ConnectTracked(folder.ChildAdded, RegisterBoneBringModel)
+        ConnectTracked(folder.ChildRemoved, UnregisterBoneBringModel)
+    end
+
+    -- Build a small name-indexed registry once; ChildAdded/ChildRemoved maintain it.
+    AddBoneBringFolder(Workspace:FindFirstChild("Enemies"))
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    AddBoneBringFolder(worldOrigin and worldOrigin:FindFirstChild("Enemies"))
+
+    -- Clean stale movers left by the former Bring Mob implementation in both
+    -- containers used by Blox Fruits for live enemy models.
+    for folder in pairs(BoneBringFolders) do
+        for _, model in ipairs(folder:GetChildren()) do
+            local root = GetBoneBringRoot(model)
+            local staleMover = root and root:FindFirstChild("BringBodyPos")
+            if staleMover then pcall(function() staleMover:Destroy() end) end
+        end
+    end
+    for _, model in ipairs(CollectionService:GetTagged(BoneBringTag)) do
+        pcall(function() CollectionService:RemoveTag(model, BoneBringTag) end)
+    end
+
+    local function CleanupBoneBringJob(model, job)
+        if not job or job.Cleaned then return end
+        job.Cleaned = true
+        job.Done = true
+        pcall(function()
+            if job.Mover and job.Mover.Parent then job.Mover:Destroy() end
+        end)
+        pcall(function()
+            if job.Root and job.Root.Parent then
+                job.Root.CanCollide = job.OriginalCanCollide
+            end
+        end)
+        pcall(function()
+            if model and CollectionService:HasTag(model, BoneBringTag) then
+                CollectionService:RemoveTag(model, BoneBringTag)
+            end
+        end)
+        if model and BoneBringWorkers[model] == job then
+            BoneBringWorkers[model] = nil
+        end
+    end
+
+    local function StartBoneBringWorker(model)
+        if BoneBringWorkers[model] or not BoneBringEnabled or not _G.BoneBringMobs then return end
+        if not IsHauntedCastleEnemy(model) then return end
+
+        local root = GetBoneBringRoot(model)
+        local humanoid = GetBoneBringHumanoid(model)
+        local anchor = BoneBringAnchors[model.Name]
+        if not (root and humanoid and humanoid.Health > 0 and anchor) then
+            pcall(function() CollectionService:RemoveTag(model, BoneBringTag) end)
+            return
+        end
+
+        local previousMover = root:FindFirstChild(BoneBringMoverName)
+        if previousMover then pcall(function() previousMover:Destroy() end) end
+
+        local mover = Instance.new("BodyPosition")
+        mover.Name = BoneBringMoverName
+        mover.MaxForce = Vector3.new(1000000000, 1000000000, 1000000000)
+        mover.P = 30000
+        mover.D = 3000
+        mover.Position = anchor.Position
+        mover.Parent = root
+
+        local job = {
+            Root = root,
+            Humanoid = humanoid,
+            Mover = mover,
+            OriginalCanCollide = root.CanCollide,
+            LastSnap = nil,
+            Done = false,
+            Name = model.Name,
+        }
+        BoneBringWorkers[model] = job
+        pcall(function() root.CanCollide = false end)
+
+        SpawnTracked(function()
+            while RuntimeAlive()
+                and BoneBringEnabled
+                and _G.BoneBringMobs
+                and not job.Done
+                and model.Parent
+                and root.Parent
+                and humanoid.Parent
+                and humanoid.Health > 0
+                and CollectionService:HasTag(model, BoneBringTag) do
+
+                local destination = BoneBringAnchors[job.Name]
+                if destination then
+                    local distance = (root.Position - destination.Position).Magnitude
+                    mover.Position = destination.Position
+                    if distance <= 225 then
+                        if not job.LastSnap or (job.LastSnap - destination.Position).Magnitude > 2 then
+                            -- One final snap after the mover has brought the NPC close;
+                            -- do not rewrite CFrame every frame.
+                            root.CFrame = destination
+                            job.LastSnap = destination.Position
+                        end
+                    end
+                    if root.CanCollide then root.CanCollide = false end
+                end
+                task.wait(BoneBringTagDelay)
+            end
+            CleanupBoneBringJob(model, job)
+        end)
+    end
+
+    -- CollectionService dispatches one worker per newly tagged NPC, instead of
+    -- running a separate full-world scan for every mob.
+    ConnectTracked(CollectionService:GetInstanceAddedSignal(BoneBringTag), StartBoneBringWorker)
+
+    local function SetBoneBringAnchor(target)
+        if not target or not target.Model or not target.Root then return end
+        local name = target.Model.Name
+        local targetCFrame = target.Root.CFrame
+        local previous = BoneBringAnchors[name]
+        if not previous or (previous.Position - targetCFrame.Position).Magnitude > 25 then
+            BoneBringAnchors[name] = targetCFrame
+        end
+    end
+
+    local function CountBoneBringGroup(name)
+        local count = 0
+        for model, job in pairs(BoneBringWorkers) do
+            if job.Name == name and not job.Done and model.Parent then
+                local humanoid = GetBoneBringHumanoid(model)
+                if humanoid and humanoid.Health > 0 then count = count + 1 end
+            end
+        end
+        return count
+    end
+
+    local function UpdateBoneBringSimulationRadius()
+        local now = os.clock()
+        if now - BoneBringLastSimulationUpdate < 3 then return end
+        BoneBringLastSimulationUpdate = now
+        if type(sethiddenproperty) == "function" then
+            pcall(function()
+                -- Same network-simulation-radius approach seen in public Blox Fruits hubs.
+                sethiddenproperty(LocalPlayer, "SimulationRadius", 112412400000)
+                sethiddenproperty(LocalPlayer, "MaxSimulationRadius", 112412400000)
+            end)
+        end
+    end
+
+    local function GetClosestBoneBringTarget(playerRoot)
+        if not (playerRoot and playerRoot.Parent) then return nil end
+        local nearest, nearestDistance = nil, math.huge
+        -- Only inspect the four Haunted Castle bone-farming NPC groups registered
+        -- through Enemies.ChildAdded; no repeated recursive Workspace scan.
+        for name, group in pairs(BoneBringGroups) do
+            if BoneBringEnemyNames[name] then
+                for _, model in ipairs(group) do
+                    if model.Parent then
+                        local humanoid = GetBoneBringHumanoid(model)
+                        local root = GetBoneBringRoot(model)
+                        if humanoid and humanoid.Health > 0 and root then
+                            local distance = (root.Position - playerRoot.Position).Magnitude
+                            if distance < nearestDistance then
+                                nearestDistance = distance
+                                nearest = { Model = model, Root = root, Humanoid = humanoid }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return nearest, nearestDistance
+    end
+
+    local function ScanBoneBringCurrentZone()
+        UpdateBoneBringSimulationRadius()
+        local char = LocalPlayer.Character
+        local playerRoot = char and char:FindFirstChild("HumanoidRootPart")
+        local playerHumanoid = char and char:FindFirstChildOfClass("Humanoid")
+        if not (playerRoot and playerHumanoid and playerHumanoid.Health > 0) then return end
+
+        local target
+        if _G.AutoBone and CurrentBoneFarmTarget then
+            local currentModel = CurrentBoneFarmTarget.Model
+            local currentRoot = currentModel and GetBoneBringRoot(currentModel)
+            local currentHumanoid = currentModel and GetBoneBringHumanoid(currentModel)
+            if currentModel and currentModel.Parent and currentRoot
+                and currentHumanoid and currentHumanoid.Health > 0
+                and BoneBringEnemyNames[currentModel.Name] then
+                target = {
+                    Model = currentModel,
+                    Root = currentRoot,
+                    Humanoid = currentHumanoid,
+                }
+            end
+        end
+        if not target then
+            target = GetClosestBoneBringTarget(playerRoot)
+        end
+        if not target then return end
+        SetBoneBringAnchor(target)
+
+        local name = target.Model.Name
+        local anchor = BoneBringAnchors[name]
+        local group = BoneBringGroups[name]
+        if not (anchor and group) then return end
+
+        local activeInZone = CountBoneBringGroup(name)
+        if activeInZone >= BoneBringMaxPerZone then return end
+
+        local candidates = {}
+        local playerPosition = playerRoot.Position
+        for _, model in ipairs(group) do
+            if model.Parent and not BoneBringWorkers[model] and not CollectionService:HasTag(model, BoneBringTag) then
+                local humanoid = GetBoneBringHumanoid(model)
+                local root = GetBoneBringRoot(model)
+                if humanoid and humanoid.Health > 0 and root then
+                    local fromPlayer = (root.Position - playerPosition).Magnitude
+                    local fromZoneAnchor = (root.Position - anchor.Position).Magnitude
+                    if fromPlayer <= BoneBringRange and fromZoneAnchor <= BoneBringZoneRadius then
+                        candidates[#candidates + 1] = { Model = model, Distance = fromZoneAnchor }
+                    end
+                end
+            end
+        end
+
+        table.sort(candidates, function(a, b) return a.Distance < b.Distance end)
+        local slots = BoneBringMaxPerZone - activeInZone
+        for index = 1, math.min(slots, #candidates) do
+            pcall(function() CollectionService:AddTag(candidates[index].Model, BoneBringTag) end)
+        end
+    end
+
+    local function ClearBoneBringWorkers()
+        for model, job in pairs(BoneBringWorkers) do
+            CleanupBoneBringJob(model, job)
+        end
+        for _, model in ipairs(CollectionService:GetTagged(BoneBringTag)) do
+            pcall(function() CollectionService:RemoveTag(model, BoneBringTag) end)
+        end
+    end
+
+    local function StartBoneZoneBring()
+        if BoneBringEnabled then return end
+        BoneBringEnabled = true
+        _G.BoneBringMobs = true
+        BoneBringGeneration = BoneBringGeneration + 1
+        UpdateBoneBringSimulationRadius()
+        local generation = BoneBringGeneration
+        BoneBringThread = SpawnTracked(function()
+            while RuntimeAlive() and BoneBringEnabled and BoneBringGeneration == generation and _G.BoneBringMobs do
+                pcall(ScanBoneBringCurrentZone)
+                task.wait(BoneBringScanDelay)
+            end
+            if BoneBringGeneration == generation then
+                BoneBringEnabled = false
+                BoneBringThread = nil
+                ClearBoneBringWorkers()
+            end
+        end)
+    end
+
+    local function StopBoneZoneBring()
+        BoneBringEnabled = false
+        _G.BoneBringMobs = false
+        BoneBringGeneration = BoneBringGeneration + 1
+        BoneBringThread = nil
+        ClearBoneBringWorkers()
+    end
+
+    -- A new runtime can stop the old one; make sure tagged movers are cleaned as well.
+    local previousCleanup = Runtime.Cleanup
+    Runtime.Cleanup = function()
+        StopBoneZoneBring()
+        if type(previousCleanup) == "function" then pcall(previousCleanup) end
+    end
+
+    CreateToggleWithHotkey(RJR["Bone"], {
+        Title = "Bring Mob",
+        Description = "Regroupe les ennemis de la zone Haunted Castle active, par type de NPC, avec un mover dédié par ennemi.",
+        Value = ConfigGet("BoneBringMobs"),
+        Callback = function(value)
+            _G.BoneBringMobs = value
+            if value then
+                StartBoneZoneBring()
+                RaidNotifyLimited("bone-bring-enabled", "Bring Mob activé : regroupement par zone et par type d'ennemi.", 3)
+            else
+                StopBoneZoneBring()
+            end
+            SaveConfiguration()
+        end
+    }, "BoneBringMobs")
+
+    if _G.BoneBringMobs then StartBoneZoneBring() end
+end
 
 -- Haunted Castle Bone farm: independent from Raid settings.
 CreateToggleWithHotkey(RJR["Bone"], {
@@ -4774,180 +5152,6 @@ end
 
 if _G.ClickJump then StartClickJump() end
 
-local StartBringMobs, StopBringMobs
-
-do
--- 聚怪 (移植自 main.lua): 每只怪挂一个 BodyPosition 拉过来, 不再每帧硬改 CFrame
-local BRING_RANGE = 400          -- 以自己为中心, 多远内的怪会被拉
-local BRING_FEET_OFFSET = 20     -- 拉到 HRP 下方多少格 (自己脚下)
-local BRING_MAX_ACTIVE = 8       -- 同时最多拉几只
-local BRING_NEW_PER_SCAN = 2     -- 每次扫描最多新加几只
-local BRING_SCAN_INTERVAL = 0.35
-
-local BringJobs = {}
-local bringRunning = false
-local bringGen = 0
-local simAt = 0
-
-local function IsNoBringMob(model)
-    local name = model and model.Name or ""
-    return name == "Tyrant of the Skies" or name:find("Snowman", 1, true) ~= nil
-end
-
-local function GetFeetPosition()
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not hrp or not hum or hum.Health <= 0 then return nil end
-    return hrp.Position - Vector3.new(0, BRING_FEET_OFFSET, 0)
-end
-
-local function ClearBringJobs()
-    for mob, job in pairs(BringJobs) do
-        job.Done = true
-        BringJobs[mob] = nil
-    end
-end
-
-local function BringStart(mob)
-    if BringJobs[mob] or IsNoBringMob(mob) then return end
-    local root = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
-    local hum = mob:FindFirstChildOfClass("Humanoid")
-    if not root or not hum then return end
-    local job = { Done = false, ExpireAt = tick() + 60 }
-    BringJobs[mob] = job
-    SpawnTracked(function()
-        local bodyPos = root:FindFirstChild("BringBodyPos")
-        if not bodyPos then
-            bodyPos = Instance.new("BodyPosition")
-            bodyPos.Name = "BringBodyPos"
-            bodyPos.MaxForce = Vector3.new(1000000, 1000000, 1000000)
-            bodyPos.P = 8000
-            bodyPos.D = 600
-            bodyPos.Position = root.Position
-            bodyPos.Parent = root
-        end
-        local previousWalkSpeed, previousJumpPower = hum.WalkSpeed, hum.JumpPower
-        local savedCollisions = {}
-        for _, part in ipairs(mob:GetDescendants()) do
-            if part:IsA("BasePart") then
-                savedCollisions[part] = part.CanCollide
-                if part.CanCollide then part.CanCollide = false end
-            end
-        end
-        pcall(function() hum.WalkSpeed = 0 end)
-        pcall(function() hum.JumpPower = 0 end)
-        local failCount = 0
-        local lastDestination = nil
-        while RuntimeAlive() and _G.BringMobs and not job.Done and mob.Parent and root.Parent and hum.Health > 0
-            and tick() < job.ExpireAt do
-            local feet = GetFeetPosition()
-            if feet and (root.Position - feet).Magnitude <= BRING_RANGE + 100 then
-                -- Let the mover handle the physical travel. Do not hard-teleport
-                -- every 0.04s; that causes physics/network churn and stuttering.
-                if not lastDestination or (feet - lastDestination).Magnitude >= 0.75 then
-                    bodyPos.Position = feet
-                    lastDestination = feet
-                end
-                failCount = 0
-            else
-                failCount = failCount + 1
-            end
-            if failCount > 15 then break end
-            task.wait(0.12)
-        end
-        job.Done = true
-        if BringJobs[mob] == job then BringJobs[mob] = nil end
-        pcall(function()
-            if bodyPos and bodyPos.Parent then bodyPos:Destroy() end
-            if hum and hum.Parent then
-                hum.WalkSpeed = previousWalkSpeed
-                hum.JumpPower = previousJumpPower
-            end
-            for part, previous in pairs(savedCollisions) do
-                if part and part.Parent then part.CanCollide = previous end
-            end
-        end)
-    end)
-end
-
-local function BringScan()
-    local feet = GetFeetPosition()
-    if not feet then return end
-
-    local now = tick()
-    if now - simAt > 3 then
-        simAt = now
-        pcall(function()
-            if sethiddenproperty then
-                local sim = math.clamp(BRING_RANGE + 50, 100, 500)
-                sethiddenproperty(LocalPlayer, "SimulationRadius", sim)
-                sethiddenproperty(LocalPlayer, "MaxSimulationRadius", sim)
-            end
-        end)
-    end
-
-    local active = 0
-    for mob, job in pairs(BringJobs) do
-        local hum = mob:FindFirstChildOfClass("Humanoid")
-        if not mob.Parent or not hum or hum.Health <= 0 then
-            job.Done = true
-            BringJobs[mob] = nil
-        else
-            job.ExpireAt = now + 60
-            active = active + 1
-        end
-    end
-    if active >= BRING_MAX_ACTIVE then return end
-
-    local enemies = Workspace:FindFirstChild("Enemies")
-    if not enemies then return end
-    local candidates = {}
-    for _, v in ipairs(enemies:GetChildren()) do
-        if not BringJobs[v] and v:IsA("Model") and not IsNoBringMob(v) then
-            local hum = v:FindFirstChildOfClass("Humanoid")
-            local root = v:FindFirstChild("HumanoidRootPart") or v.PrimaryPart
-            if hum and hum.Health > 0 and root then
-                local d = (root.Position - feet).Magnitude
-                if d <= BRING_RANGE then
-                    candidates[#candidates + 1] = { mob = v, d = d }
-                end
-            end
-        end
-    end
-    table.sort(candidates, function(a, b) return a.d < b.d end)
-    local limit = math.min(BRING_NEW_PER_SCAN, BRING_MAX_ACTIVE - active)
-    for i = 1, math.min(limit, #candidates) do
-        BringStart(candidates[i].mob)
-    end
-end
-
-StartBringMobs = function()
-    if bringRunning then return end
-    bringRunning = true
-    bringGen = bringGen + 1
-    local myGen = bringGen
-    SpawnTracked(function()
-        while RuntimeAlive() and bringGen == myGen and _G.BringMobs do
-            pcall(BringScan)
-            task.wait(BRING_SCAN_INTERVAL)
-        end
-        if bringGen == myGen then
-            bringRunning = false
-            ClearBringJobs()
-        end
-    end)
-end
-
-StopBringMobs = function()
-    _G.BringMobs = false
-    bringRunning = false
-    bringGen = bringGen + 1
-    ClearBringJobs()
-end
-end
-
-if _G.BringMobs then StartBringMobs() end
 
 RJR[L("杂项")]:Slider({
     Title = L("视角缩放距离"),
@@ -5062,12 +5266,6 @@ CreateToggleWithHotkey(RJR[L("杂项")], {
     Value = ConfigGet("ClickJump"),
     Callback = Bind("ClickJump", { Start = StartClickJump, Stop = StopClickJump })
 }, "ClickJump")
-
-CreateToggleWithHotkey(RJR[L("杂项")], {
-    Title = "Bring Mob",
-    Value = ConfigGet("BringMobs") or false,
-    Callback = Bind("BringMobs", { Start = StartBringMobs, Stop = StopBringMobs })
-}, "BringMobs")
 
 RJR[L("商店")]:Button({
     Title = L("重置数据"),
