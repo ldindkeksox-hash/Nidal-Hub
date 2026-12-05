@@ -818,9 +818,13 @@ local function GetActiveRaidIsland()
     return nil, nil
 end
 
+local IsRaidCurrentlyActive
+
 local function RaidAttackEnabled()
-    -- Auto Complete must keep the raid attack loop enabled even if the game
-    -- temporarily streams out the Locations folder between island transitions.
+    -- Keep raid attacks tied to the live raid session, not stale Island markers.
+    -- The timer is authoritative once its GUI has replicated.
+    local raidIsActive = IsRaidCurrentlyActive == nil or IsRaidCurrentlyActive()
+    if not raidIsActive then return false end
     if _G.RaidAutoComplete == true then return true end
     local islandIndex = GetActiveRaidIsland()
     return _G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5)
@@ -1741,8 +1745,7 @@ local function LoadCheapestRaidFruit()
     return false
 end
 
--- Forward declaration: chip purchase/unstore must wait until the current raid ends.
-local IsRaidCurrentlyActive
+-- Chip purchase/unstore must wait until the current raid ends.
 local raidChipRequestBusy = false
 -- Short grace period after pressing the summon button, before the raid timer/islands replicate.
 local raidChipHoldUntil = 0
@@ -2047,16 +2050,18 @@ end
 local autoRaidLaunchThread = nil
 
 IsRaidCurrentlyActive = function()
-    -- The in-game raid timer is the clearest active-raid signal when it exists.
     local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
     local mainGui = playerGui and playerGui:FindFirstChild("Main")
     local timer = mainGui and mainGui:FindFirstChild("Timer")
-    if timer and timer:IsA("GuiObject") and timer.Visible then
-        return true
+
+    -- Once the timer GUI exists, its visibility is the source of truth.
+    -- Island markers can remain in Workspace after the raid has ended.
+    if timer and timer:IsA("GuiObject") then
+        return timer.Visible == true
     end
 
-    -- Island 1-5 are created in _WorldOrigin during a raid. Check all five,
-    -- not only the nearest island, so transitions between islands are covered.
+    -- Fallback only for clients where the timer GUI has not replicated yet.
+    -- Keep support for the five island markers during initial loading.
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
     if locations then
@@ -2459,9 +2464,17 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
     orientationMover.Responsiveness = 32
 
     if targetRoot and targetRoot.Parent then
+        local desiredAnchor = targetRoot.Position + Vector3.new(0, height or 26, 0)
         if raidFlightTargetModel ~= targetModel or not raidFlightAnchor then
             raidFlightTargetModel = targetModel
-            raidFlightAnchor = targetRoot.Position + Vector3.new(0, height or 20, 0)
+            raidFlightAnchor = desiredAnchor
+        else
+            -- Follow small NPC/Bring movements smoothly instead of leaving the
+            -- player hovering over an old position or snapping every scan.
+            local anchorDelta = desiredAnchor - raidFlightAnchor
+            if anchorDelta.Magnitude > 0.75 then
+                raidFlightAnchor = raidFlightAnchor:Lerp(desiredAnchor, 0.28)
+            end
         end
         positionMover.Position = raidFlightAnchor
         local flatTarget = Vector3.new(targetRoot.Position.X, root.Position.Y, targetRoot.Position.Z)
@@ -2639,7 +2652,7 @@ local function StartAutoBoneLoop()
                         if target then
                             -- Auto Bone follows the nearest living Haunted Castle target.
                             -- The Bone Bring Mob option uses this live target as its zone anchor.
-                            SetRaidFlightTarget(root, target.Model, target.Root, 18)
+                            SetRaidFlightTarget(root, target.Model, target.Root, 26)
                             local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
                             if not tool then
                                 RaidNotifyLimited("bone-no-tool", "NPC détectés, mais aucune arme ou style de combat n'est équipé.", 12)
@@ -2679,6 +2692,8 @@ local function StartRaidFarmLoop()
         local raidProgressIndex = 0
         local lastKnownRaidIslandIndex = nil
         local lastKnownRaidIslandCFrame = nil
+        local hadActiveRaid = false
+        local raidEndDampUntil = 0
 
         while RuntimeAlive() and (_G.RaidAutoComplete or _G.RaidInstantKill45) do
             local stepOk, stepError = pcall(function()
@@ -2771,8 +2786,35 @@ local function StartRaidFarmLoop()
                     end
                 end
 
-                if not IsRaidCurrentlyActive() then
+                local raidIsActive = IsRaidCurrentlyActive()
+                if raidIsActive then
+                    hadActiveRaid = true
+                end
+
+                if not raidIsActive then
                     ClearRaidFlight()
+                    if hadActiveRaid then
+                        hadActiveRaid = false
+                        raidEndDampUntil = os.clock() + 1.25
+                        if Runtime.StopRaidBring then
+                            pcall(Runtime.StopRaidBring)
+                        end
+                        RaidNotifyLimited("raid-complete-stop",
+                            "Raid terminé : vol et regroupement des PNJ arrêtés. Le personnage reste immobile.", 5)
+                    end
+
+                    -- Briefly damp residual mover momentum after the server
+                    -- returns the player to Castle on the Sea.
+                    if os.clock() < raidEndDampUntil and root and root.Parent then
+                        pcall(function()
+                            root.AssemblyLinearVelocity = Vector3.zero
+                            root.AssemblyAngularVelocity = Vector3.zero
+                            if humanoid and humanoid.Parent then
+                                humanoid:Move(Vector3.zero, false)
+                            end
+                        end)
+                    end
+
                     lastTargetName = nil
                     lastIslandIndex = nil
                     raidProgressIndex = 0
@@ -2811,7 +2853,7 @@ local function StartRaidFarmLoop()
 
                     -- Track the nearest living NPC; after it dies, the next loop
                     -- reacquires the next living NPC automatically.
-                    SetRaidFlightTarget(root, target.Model, target.Root, 24)
+                    SetRaidFlightTarget(root, target.Model, target.Root, 26)
                     task.wait(0.10)
                 else
                     lastTargetName = nil
@@ -2823,8 +2865,11 @@ local function StartRaidFarmLoop()
                     if islandIndex and islandCFrame then
                         -- Route to the latest unlocked island marker, including
                         -- its cached CFrame if the marker temporarily streams out.
-                        local islandWaypoint = islandCFrame:PointToWorldSpace(Vector3.new(0, 70, 100))
-                        SetRaidFlightTarget(root, island or ("Island " .. tostring(islandIndex)), nil, 70, islandWaypoint)
+                        -- Use the same compact overhead position used by proven
+                        -- public raid examples; a forward offset can put the player
+                        -- outside the island footprint while waiting for the next wave.
+                        local islandWaypoint = islandCFrame:PointToWorldSpace(Vector3.new(0, 26, 0))
+                        SetRaidFlightTarget(root, island or ("Island " .. tostring(islandIndex)), nil, 26, islandWaypoint)
                         RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
                     elseif islandIndex then
                         SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
