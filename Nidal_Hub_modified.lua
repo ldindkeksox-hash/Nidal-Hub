@@ -2375,13 +2375,14 @@ local function EnsureRaidFlight(root)
         alignPosition.Attachment0 = att
         alignPosition.Position = root.Position
         alignPosition.MaxForce = 1000000000
-        -- Faster travel between raid islands; MaxVelocity is the movement cap.
-        alignPosition.MaxVelocity = 190
-        alignPosition.Responsiveness = 100
-        -- Apply lift at the assembly center to avoid attack animations/weapon
-        -- swings adding an off-center torque that makes the avatar pitch forward.
+        -- Apply lift at the assembly center so weapon animations do not add
+        -- off-center torque to the character's root.
         alignPosition.ApplyAtCenterOfMass = true
-        alignPosition.RigidityEnabled = true
+        -- Keep rigidity off: MaxVelocity and Responsiveness then control
+        -- smooth travel instead of letting the solver snap to each new target.
+        alignPosition.MaxVelocity = 80
+        alignPosition.Responsiveness = 30
+        alignPosition.RigidityEnabled = false
         alignPosition.Parent = root
 
         local alignOrientation = Instance.new("AlignOrientation")
@@ -2390,9 +2391,10 @@ local function EnsureRaidFlight(root)
         alignOrientation.Attachment0 = att
         alignOrientation.CFrame = root.CFrame
         alignOrientation.MaxTorque = 1000000000
-        alignOrientation.MaxAngularVelocity = 150
-        alignOrientation.Responsiveness = 200
-        alignOrientation.RigidityEnabled = true
+        alignOrientation.MaxAngularVelocity = 28
+        alignOrientation.Responsiveness = 32
+        -- Use bounded angular speed so heading changes remain smooth.
+        alignOrientation.RigidityEnabled = false
         alignOrientation.Parent = root
         return att, alignPosition, alignOrientation
     end)
@@ -2421,6 +2423,21 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
     local positionMover, orientationMover = EnsureRaidFlight(root)
     if not (positionMover and orientationMover) then return nil, nil end
 
+    -- Combat approaches should be controlled and steady; island transfers can
+    -- use a higher but still capped cruise speed. Rigidity must remain false
+    -- for these MaxVelocity/Responsiveness limits to take effect.
+    positionMover.RigidityEnabled = false
+    if targetRoot and targetRoot.Parent then
+        positionMover.MaxVelocity = 78
+        positionMover.Responsiveness = 30
+    else
+        positionMover.MaxVelocity = 135
+        positionMover.Responsiveness = 38
+    end
+    orientationMover.RigidityEnabled = false
+    orientationMover.MaxAngularVelocity = 28
+    orientationMover.Responsiveness = 32
+
     if targetRoot and targetRoot.Parent then
         if raidFlightTargetModel ~= targetModel or not raidFlightAnchor then
             raidFlightTargetModel = targetModel
@@ -2437,9 +2454,10 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
                 orientationMover.CFrame = CFrame.lookAt(root.Position, root.Position + flatLook)
             end
         end
-        -- Remove residual angular momentum so M1/skill animations cannot tilt
-        -- the whole avatar while the hover point remains fixed.
-        root.AssemblyAngularVelocity = Vector3.zero
+        -- Remove pitch/roll momentum but preserve yaw so the character stays
+        -- upright without fighting the smooth turn toward the next target.
+        local angularVelocity = root.AssemblyAngularVelocity
+        root.AssemblyAngularVelocity = Vector3.new(0, angularVelocity.Y, 0)
     else
         if raidFlightTargetModel ~= targetModel or not raidFlightAnchor then
             raidFlightTargetModel = targetModel
@@ -2481,7 +2499,7 @@ local function GetRaidIslandIndexAtPosition(position)
     return bestIndex
 end
 
-local function GetNearestRaidEnemy(root)
+local function GetNearestRaidEnemy(root, activeIslandIndex)
     if not (root and root.Parent) then return nil end
     local containers, seenContainers = {}, {}
     local function addContainer(container)
@@ -2507,10 +2525,18 @@ local function GetNearestRaidEnemy(root)
                 local humanoid = model:FindFirstChildOfClass("Humanoid")
                 local enemyRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
                 if humanoid and humanoid.Health > 0 and enemyRoot and enemyRoot:IsA("BasePart") then
-                    local distance = (enemyRoot.Position - root.Position).Magnitude
-                    if distance <= 6000 and distance < nearestDistance then
-                        nearestDistance = distance
-                        nearest = { Model = model, Humanoid = humanoid, Root = enemyRoot }
+                    -- Only attack NPCs assigned to the newest unlocked raid
+                    -- island. Without this check, a surviving/streamed NPC from
+                    -- Island 1 can keep the farm anchored there after progress.
+                    local enemyIslandIndex = GetRaidIslandIndexAtPosition(enemyRoot.Position)
+                    local belongsToActiveIsland = activeIslandIndex == nil
+                        or enemyIslandIndex == activeIslandIndex
+                    if belongsToActiveIsland then
+                        local distance = (enemyRoot.Position - root.Position).Magnitude
+                        if distance <= 6000 and distance < nearestDistance then
+                            nearestDistance = distance
+                            nearest = { Model = model, Humanoid = humanoid, Root = enemyRoot }
+                        end
                     end
                 end
             end
@@ -2639,7 +2665,10 @@ local function StartRaidFarmLoop()
                     raidProgressIndex = math.max(raidProgressIndex, detectedIndex)
                 end
                 local islandIndex = detectedIndex or (raidProgressIndex > 0 and raidProgressIndex or nil)
-                local island = detectedIsland
+                -- If the Locations folder briefly streams out during an island
+                -- transition, keep using the last known island marker instead
+                -- of hovering in place and waiting forever for detectedIsland.
+                local island = detectedIsland or (islandIndex and GetRaidIslandByIndex(islandIndex) or nil)
                 local shouldMove = _G.RaidAutoComplete == true
                     or (_G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5))
 
@@ -2678,7 +2707,7 @@ local function StartRaidFarmLoop()
                     RaidNotifyLimited("active-island-" .. tostring(islandIndex), "Île active détectée : " .. tostring(islandIndex) .. "/5. Recherche des ennemis...", 1)
                 end
 
-                local target = GetNearestRaidEnemy(root)
+                local target = GetNearestRaidEnemy(root, islandIndex)
                 if target then
                     local targetIslandIndex = GetRaidIslandIndexAtPosition(target.Root.Position)
 
@@ -2707,7 +2736,10 @@ local function StartRaidFarmLoop()
                     if islandIndex and island then
                         local currentIslandCFrame = GetRaidIslandCFrame(island)
                         if currentIslandCFrame then
-                            SetRaidFlightTarget(root, island, nil, 50, currentIslandCFrame.Position + Vector3.new(0, 50, 0))
+                            -- Public raid farms consistently route to the highest
+                            -- unlocked marker with an offset above and outside its center.
+                            local islandWaypoint = currentIslandCFrame:PointToWorldSpace(Vector3.new(0, 70, 100))
+                            SetRaidFlightTarget(root, island, nil, 70, islandWaypoint)
                             RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
                         else
                             SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
