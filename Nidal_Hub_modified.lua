@@ -1885,9 +1885,21 @@ local function TriggerRaid()
         detector, prompt = FindRaidActivator(Workspace)
     end
 
+    -- The raid chip must be unequipped before pressing the summon button.
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        pcall(function() humanoid:UnequipTools() end)
+        task.wait(0.2)
+    end
+
     if detector and type(fireclickdetector) == "function" then
-        local ok = pcall(fireclickdetector, detector)
+        -- A zero distance bypasses executor-side ClickDetector distance checks;
+        -- the server still validates the actual raid-start requirements.
+        local ok = pcall(fireclickdetector, detector, 0)
         if ok then return true end
+        local retryOk = pcall(fireclickdetector, detector)
+        if retryOk then return true end
     end
 
     if prompt and type(fireproximityprompt) == "function" then
@@ -1943,14 +1955,23 @@ local function StartAutoRaidLaunchLoop()
     autoRaidLaunchThread = SpawnTracked(function()
         local nextAttemptAt = 0
         local warnedNoChipOption = false
+        local pendingConfirmationUntil = 0
 
         while RuntimeAlive() and _G.RaidAutoComplete do
             if IsRaidCurrentlyActive() then
                 -- A raid is underway. Do not click the summon button or prepare another chip.
                 raidChipHoldUntil = 0
+                pendingConfirmationUntil = 0
                 nextAttemptAt = 0
                 warnedNoChipOption = false
                 task.wait(1)
+            elseif pendingConfirmationUntil > 0 and os.clock() >= pendingConfirmationUntil then
+                pendingConfirmationUntil = 0
+                raidChipHoldUntil = 0
+                nextAttemptAt = os.clock() + 2
+                RaidNotifyLimited("raid-launch-not-confirmed",
+                    "The summon button was pressed, but the game did not confirm a raid. Check that you are on the yellow Castle platform and that the chip is unequipped.", 6)
+                task.wait(0.5)
             elseif HasRaidChip() then
                 warnedNoChipOption = false
                 if os.clock() >= nextAttemptAt then
@@ -1959,10 +1980,11 @@ local function StartAutoRaidLaunchLoop()
                     nextAttemptAt = os.clock() + 12
                     local result = TriggerRaid()
                     if result == true then
-                        raidChipHoldUntil = os.clock() + 40
+                        raidChipHoldUntil = os.clock() + 6
+                        pendingConfirmationUntil = os.clock() + 6
                         WindUI:Notify({
                             Title = "Raid",
-                            Content = "Raid launch requested. Waiting for the raid to start...",
+                            Content = "Summon button pressed. Verifying that the raid actually starts...",
                             Duration = 4
                         })
                     elseif result == "nobutton" then
@@ -2196,11 +2218,21 @@ local function RaidNotifyLimited(key, message, interval)
     end)
 end
 
+local raidFlightHumanoid = nil
+local raidFlightOriginalAutoRotate = nil
+local raidFlightTargetModel = nil
+local raidFlightAnchor = nil
+
 local function ClearRaidFlight()
     if raidFlightPosition then pcall(function() raidFlightPosition:Destroy() end) end
     if raidFlightOrientation then pcall(function() raidFlightOrientation:Destroy() end) end
     if raidFlightAttachment then pcall(function() raidFlightAttachment:Destroy() end) end
+    if raidFlightHumanoid and raidFlightHumanoid.Parent and raidFlightOriginalAutoRotate ~= nil then
+        pcall(function() raidFlightHumanoid.AutoRotate = raidFlightOriginalAutoRotate end)
+    end
     raidFlightPosition, raidFlightOrientation, raidFlightAttachment, raidFlightRoot = nil, nil, nil, nil
+    raidFlightHumanoid, raidFlightOriginalAutoRotate = nil, nil
+    raidFlightTargetModel, raidFlightAnchor = nil, nil
 end
 
 -- Use modern mover constraints instead of the deprecated BodyPosition/BodyGyro pair.
@@ -2253,7 +2285,45 @@ local function EnsureRaidFlight(root)
     raidFlightAttachment = attachment
     raidFlightPosition = position
     raidFlightOrientation = orientation
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        raidFlightHumanoid = humanoid
+        raidFlightOriginalAutoRotate = humanoid.AutoRotate
+        humanoid.AutoRotate = false
+    end
     return position, orientation
+end
+
+-- Keep a fixed hover point for each target instead of chasing every NPC movement.
+-- Face the target on the horizontal plane so the character never pitches downward.
+local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallbackPosition)
+    local positionMover, orientationMover = EnsureRaidFlight(root)
+    if not (positionMover and orientationMover) then return nil, nil end
+
+    if targetRoot and targetRoot.Parent then
+        if raidFlightTargetModel ~= targetModel or not raidFlightAnchor then
+            raidFlightTargetModel = targetModel
+            raidFlightAnchor = targetRoot.Position + Vector3.new(0, height or 20, 0)
+        end
+        positionMover.Position = raidFlightAnchor
+        local flatTarget = Vector3.new(targetRoot.Position.X, root.Position.Y, targetRoot.Position.Z)
+        if (flatTarget - root.Position).Magnitude > 0.05 then
+            orientationMover.CFrame = CFrame.lookAt(root.Position, flatTarget)
+        end
+    else
+        if raidFlightTargetModel ~= nil or not raidFlightAnchor then
+            raidFlightTargetModel = nil
+            raidFlightAnchor = fallbackPosition or (root.Position + Vector3.new(0, 8, 0))
+        end
+        positionMover.Position = raidFlightAnchor
+        local look = root.CFrame.LookVector
+        local flatLook = Vector3.new(look.X, 0, look.Z)
+        if flatLook.Magnitude > 0.05 then
+            orientationMover.CFrame = CFrame.lookAt(root.Position, root.Position + flatLook)
+        end
+    end
+    return positionMover, orientationMover
 end
 
 local function GetRaidIslandByIndex(index)
@@ -2391,8 +2461,7 @@ local function StartAutoBoneLoop()
                         if target then
                             -- Auto Bone follows the nearest living Haunted Castle target.
                             -- The Bone Bring Mob option uses this live target as its zone anchor.
-                            positionMover.Position = target.Root.Position + Vector3.new(0, 18, 0)
-                            orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
+                            SetRaidFlightTarget(root, target.Model, target.Root, 18)
                             local tool = char:FindFirstChildOfClass("Tool") or char:FindFirstChild("EquippedWeapon")
                             if not tool then
                                 RaidNotifyLimited("bone-no-tool", "NPC détectés, mais aucune arme ou style de combat n'est équipé.", 12)
@@ -2400,7 +2469,7 @@ local function StartAutoBoneLoop()
                             RaidNotifyLimited("bone-target", "Auto Bone : zone " .. target.Model.Name, 5)
                         else
                             CurrentBoneFarmTarget = nil
-                            positionMover.Position = root.Position + Vector3.new(0, 12, 0)
+                            SetRaidFlightTarget(root, nil, nil, 12, root.Position + Vector3.new(0, 12, 0))
                             RaidNotifyLimited("bone-no-target", "Aucun ennemi du Château hanté détecté. Attente du respawn.", 12)
                         end
                     end
@@ -2497,8 +2566,7 @@ local function StartRaidFarmLoop()
 
                     -- Track the nearest living NPC; after it dies, the next loop
                     -- reacquires the next living NPC automatically.
-                    positionMover.Position = target.Root.Position + Vector3.new(0, 24, 0)
-                    orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
+                    SetRaidFlightTarget(root, target.Model, target.Root, 24)
                     task.wait(0.10)
                 else
                     lastTargetName = nil
@@ -2510,11 +2578,10 @@ local function StartRaidFarmLoop()
                     if islandIndex and island then
                         local currentIslandCFrame = GetRaidIslandCFrame(island)
                         if currentIslandCFrame then
-                            positionMover.Position = currentIslandCFrame.Position + Vector3.new(0, 50, 0)
-                            orientationMover.CFrame = CFrame.lookAt(root.Position, currentIslandCFrame.Position)
+                            SetRaidFlightTarget(root, island, nil, 50, currentIslandCFrame.Position + Vector3.new(0, 50, 0))
                             RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
                         else
-                            positionMover.Position = root.Position + Vector3.new(0, 8, 0)
+                            SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
                             RaidNotifyLimited("island-position-missing", "Marqueur de l'île " .. tostring(islandIndex) .. " détecté, mais son point de déplacement est introuvable.", 8)
                         end
                     elseif raidProgressIndex > 0 and raidProgressIndex < 5 then
@@ -3548,8 +3615,7 @@ SpawnTracked(function()
                                 CharacterNoclipAcquire("SeaEvent")
                             end
                             Runtime.SeaEventAimTarget = target.Root
-                            positionMover.Position = target.Root.Position + Vector3.new(0, 24, 0)
-                            orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
+                            SetRaidFlightTarget(root, target.Model, target.Root, 24)
                             local distance = (target.Root.Position - root.Position).Magnitude
                             if distance <= 80 then
                                 if os.clock() - lastStyleEquip >= 1 then
