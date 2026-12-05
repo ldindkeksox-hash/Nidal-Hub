@@ -1999,6 +1999,11 @@ local function TriggerRaid()
     if not chipInBackpack then return "chipequipped" end
 
     if detector and type(fireclickdetector) == "function" then
+        -- Capture the platform position BEFORE the click, in case the server
+        -- teleports the character immediately while the interaction returns.
+        local launchCharacter = LocalPlayer.Character
+        local launchRoot = launchCharacter and launchCharacter:FindFirstChild("HumanoidRootPart")
+        local launchOrigin = launchRoot and launchRoot.Position or nil
         -- Try the normal ClickDetector interaction first, then the explicit
         -- zero-distance executor form as a compatibility fallback.
         local ok = pcall(fireclickdetector, detector)
@@ -2006,11 +2011,7 @@ local function TriggerRaid()
             ok = pcall(fireclickdetector, detector, 0)
         end
         if ok then
-            -- Record the exact position on the summon platform after positioning
-            -- is complete. Auto Raid must wait for the game's actual teleport.
-            local launchCharacter = LocalPlayer.Character
-            local launchRoot = launchCharacter and launchCharacter:FindFirstChild("HumanoidRootPart")
-            Runtime.RaidLaunchOrigin = launchRoot and launchRoot.Position or nil
+            Runtime.RaidLaunchOrigin = launchOrigin
             Runtime.RaidLaunchRequestedAt = os.clock()
             Runtime.RaidLaunchPending = true
             return true
@@ -2018,11 +2019,12 @@ local function TriggerRaid()
     end
 
     if prompt and type(fireproximityprompt) == "function" then
+        local launchCharacter = LocalPlayer.Character
+        local launchRoot = launchCharacter and launchCharacter:FindFirstChild("HumanoidRootPart")
+        local launchOrigin = launchRoot and launchRoot.Position or nil
         local ok = pcall(fireproximityprompt, prompt)
         if ok then
-            local launchCharacter = LocalPlayer.Character
-            local launchRoot = launchCharacter and launchCharacter:FindFirstChild("HumanoidRootPart")
-            Runtime.RaidLaunchOrigin = launchRoot and launchRoot.Position or nil
+            Runtime.RaidLaunchOrigin = launchOrigin
             Runtime.RaidLaunchRequestedAt = os.clock()
             Runtime.RaidLaunchPending = true
             return true
