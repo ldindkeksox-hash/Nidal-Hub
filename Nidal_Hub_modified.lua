@@ -101,6 +101,15 @@ local Defaults = {
     RaidAutoAwaken          = false,
     AutoBone                = false,
     AutoRandomBone           = false,
+    SeaEventAutoBoat        = false,
+    SeaEventAutoBuyBoat     = false,
+    SeaEventBoatType        = "Guardian",
+    SeaEventRouteDistance   = 8000,
+    SeaEventFightEvents     = {},
+    SeaEventSkipEvents      = {},
+    SeaEventAutoFight       = false,
+    SeaEventCombatStyle     = "Auto",
+    SeaEventSkills          = {"Z", "X", "C", "V", "F"},
     AutoSoru                = false,
 
     translateSpeed          = 50,
@@ -867,6 +876,7 @@ local RJR = {
     [L("杀戮光环")] = Window:Tab({ Title = L("杀戮光环"), Icon = "flame" }),
     ["Raid"] = Window:Tab({ Title = "Raid", Icon = "swords" }),
     ["Bone"] = Window:Tab({ Title = "Bone", Icon = "skull" }),
+    ["Sea Event"] = Window:Tab({ Title = "Sea Event", Icon = "sailboat" }),
     ["ESP"]     = Window:Tab({ Title = "ESP", Icon = "eye" }),
     [L("绘制")]     = Window:Tab({ Title = L("FOV"), Icon = "target" }),
     [L("传送")]     = Window:Tab({ Title = L("传送"), Icon = "map-pin" }),
@@ -1112,7 +1122,7 @@ local function GetTargets()
     local targets = {}
     local myPos = root.Position
     local seenTargets = {}
-    local function collect(container, include, boneOnly)
+    local function collect(container, include, boneOnly, seaEventOnly)
         if not container or not include then return end
         -- Blox Fruits keeps active enemy models as direct children of these
         -- containers. Avoid recursive scans of every body part/accessory.
@@ -1122,6 +1132,8 @@ local function GetTargets()
             end
             seenTargets[model] = true
             if boneOnly and not IsHauntedCastleEnemy(model) then continue end
+            if seaEventOnly and not (Runtime.IsSeaEventFightSelected
+                and Runtime.IsSeaEventFightSelected(model)) then continue end
             local tRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
             local tHum = model:FindFirstChildOfClass("Humanoid")
             if tRoot and tHum and tHum.Health > 0 then
@@ -1140,7 +1152,13 @@ local function GetTargets()
     local enemiesFolder = Workspace:FindFirstChild("Enemies")
     collect(enemiesFolder, _G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone, boneOnly)
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
-    collect(worldOrigin and worldOrigin:FindFirstChild("Enemies"), _G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone, boneOnly)
+    local worldEnemies = worldOrigin and worldOrigin:FindFirstChild("Enemies")
+    collect(worldEnemies, _G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone, boneOnly)
+    if _G.SeaEventAutoFight == true then
+        collect(enemiesFolder, true, false, true)
+        collect(worldEnemies, true, false, true)
+        collect(Workspace:FindFirstChild("SeaEvents"), true, false, true)
+    end
     collect(Workspace:FindFirstChild("Characters"), _G.FastAttackPlayers)
     return targets
 end
@@ -1171,7 +1189,7 @@ local function PerformAttack(useEncryptedChannel)
 end
 SpawnTracked(function()
     while RuntimeAlive() do
-        if not (_G.FastAttackMobs or _G.FastAttackPlayers or RaidAttackEnabled() or _G.AutoBone) then
+        if not (_G.FastAttackMobs or _G.FastAttackPlayers or RaidAttackEnabled() or _G.AutoBone or _G.SeaEventAutoFight) then
             task.wait(0.3)
             continue
         end
@@ -3458,6 +3476,545 @@ do
     end
 end
 
+
+-- Sea Event automation: normal boat controls + selective event engagement.
+-- The boat remains nearby during fights; only selected, non-skipped events
+-- interrupt the route. Flight reuses the existing Raid/Bone movement constraints.
+SpawnTracked(function()
+    local EventOptions = {
+        "Sea Beast", "Rumbling Waters", "Terrorshark", "Shark", "Piranha",
+        "Fish Crew Member", "Haunted Ship Raid", "Ship Raid",
+        "Rough Sea", "Treasure Island", "Haunted Shipwreck", "Mirage Island",
+        "Kitsune Island", "Prehistoric Island", "Frozen Dimension"
+    }
+    local FightOptions = {
+        "Sea Beast", "Rumbling Waters", "Terrorshark", "Shark", "Piranha",
+        "Fish Crew Member", "Haunted Ship Raid", "Ship Raid"
+    }
+    local SkillOptions = {"Z", "X", "C", "V", "F"}
+    local BoatOptions = {"Guardian", "Beast Hunter", "Enforcer", "Speed Boat", "Dinghy", "Sleigh"}
+
+    Runtime.SeaEventGetCategory = function(model)
+        if not model then return nil end
+        local name = typeof(model) == "Instance" and model.Name or tostring(model)
+        local parent = typeof(model) == "Instance" and model.Parent or nil
+        if parent and parent.Name == "SeaBeasts" then
+            local count = #parent:GetChildren()
+            return count >= 3 and "Rumbling Waters" or "Sea Beast"
+        end
+        if name == "Terrorshark" then return "Terrorshark" end
+        if name == "Shark" then return "Shark" end
+        if name == "Piranha" then return "Piranha" end
+        if name == "Fish Crew Member" then return "Fish Crew Member" end
+        if name == "Haunted Crew Member" or name == "HauntedShip" or name == "Haunted Ship" then
+            return "Haunted Ship Raid"
+        end
+        if name == "PirateBrigade" or name == "PirateGrandBrigade" or name == "FishBoat" then
+            return "Ship Raid"
+        end
+        return nil
+    end
+
+    local function HasChoice(list, choice)
+        if type(list) ~= "table" then return false end
+        for _, item in ipairs(list) do
+            if item == choice then return true end
+        end
+        return false
+    end
+
+    Runtime.IsSeaEventFightSelected = function(model)
+        local category = Runtime.SeaEventGetCategory(model)
+        if not category then return false end
+        -- Skip has priority if the same event appears in both lists.
+        if HasChoice(_G.SeaEventSkipEvents, category) then return false end
+        return HasChoice(_G.SeaEventFightEvents, category)
+    end
+
+    local function SeaEventNotify(title, message, duration)
+        pcall(function()
+            WindUI:Notify({ Title = title or "Nidal Hub | Sea Event", Content = message, Duration = duration or 4 })
+        end)
+    end
+
+    local VIM
+    pcall(function() VIM = game:GetService("VirtualInputManager") end)
+    local BoatKeys = {}
+
+    local function SetBoatKey(keyName, pressed)
+        if not VIM then return false end
+        if BoatKeys[keyName] == pressed then return true end
+        local keyCode = Enum.KeyCode[keyName]
+        if not keyCode then return false end
+        local ok = pcall(function()
+            VIM:SendKeyEvent(pressed, keyCode, false, game)
+        end)
+        if ok then
+            BoatKeys[keyName] = pressed
+        end
+        return ok
+    end
+
+    local function ReleaseBoatKeys()
+        for keyName, pressed in pairs(BoatKeys) do
+            if pressed then SetBoatKey(keyName, false) end
+        end
+    end
+
+    local function FindOwnedBoat()
+        local boats = Workspace:FindFirstChild("Boats")
+        if not boats then return nil end
+        for _, boat in ipairs(boats:GetChildren()) do
+            local owner = boat:FindFirstChild("Owner")
+            local ownerValue = owner and owner.Value
+            local isMine = ownerValue == LocalPlayer
+                or ownerValue == LocalPlayer.Name
+                or (typeof(ownerValue) == "Instance" and ownerValue.Name == LocalPlayer.Name)
+                or tostring(ownerValue) == LocalPlayer.Name
+            if isMine then
+                local seat = boat:FindFirstChild("VehicleSeat", true)
+                local root = boat.PrimaryPart or seat or boat:FindFirstChild("Engine", true)
+                if seat and root then return boat, seat, root end
+            end
+        end
+        return nil
+    end
+
+    local function BuySelectedBoat()
+        local commF = GetCommF()
+        if not (commF and commF:IsA("RemoteFunction")) then
+            SeaEventNotify("Sea Event", "Remote CommF_ indisponible : achat du bateau impossible.", 5)
+            return false
+        end
+        local boatName = tostring(_G.SeaEventBoatType or "Guardian")
+        local ok, result = pcall(function()
+            return commF:InvokeServer("BuyBoat", boatName)
+        end)
+        if ok then
+            SeaEventNotify("Sea Event", "Demande d'achat envoyée : " .. boatName .. ". Réponse serveur : " .. tostring(result), 5)
+        else
+            SeaEventNotify("Sea Event", "Échec de l'achat : " .. tostring(result) .. ". Place-toi près d'un Shipwright.", 6)
+        end
+        return ok
+    end
+
+    local function GetNearestIslandPosition(origin)
+        local map = Workspace:FindFirstChild("Map")
+        if not map then return nil end
+        local nearest, bestDistance = nil, math.huge
+        for _, item in ipairs(map:GetChildren()) do
+            if item:IsA("Model") then
+                local name = string.lower(item.Name)
+                local looksLikeIsland = name:find("island", 1, true)
+                    or name:find("outpost", 1, true)
+                    or name:find("town", 1, true)
+                    or name:find("castle", 1, true)
+                if looksLikeIsland then
+                    local ok, position = pcall(function() return item:GetPivot().Position end)
+                    if ok and position then
+                        local distance = (position - origin).Magnitude
+                        if distance < bestDistance then
+                            nearest, bestDistance = position, distance
+                        end
+                    end
+                end
+            end
+        end
+        return nearest, bestDistance
+    end
+
+    local function GetOutwardDirection(boatRoot, seat)
+        local position = boatRoot.Position
+        local islandPosition, islandDistance = GetNearestIslandPosition(position)
+        local direction
+        if islandPosition and islandDistance and islandDistance < 12000 then
+            direction = position - islandPosition
+        end
+        if not direction or Vector3.new(direction.X, 0, direction.Z).Magnitude < 0.1 then
+            direction = seat.CFrame.LookVector
+        end
+        direction = Vector3.new(direction.X, 0, direction.Z)
+        if direction.Magnitude < 0.1 then
+            direction = Vector3.new(0, 0, -1)
+        end
+        return direction.Unit
+    end
+
+    local function GetSeaEventTargets()
+        local containers = {}
+        local enemies = Workspace:FindFirstChild("Enemies")
+        if enemies then containers[#containers + 1] = enemies end
+        local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+        local worldEnemies = worldOrigin and worldOrigin:FindFirstChild("Enemies")
+        if worldEnemies and worldEnemies ~= enemies then containers[#containers + 1] = worldEnemies end
+        local seaEvents = Workspace:FindFirstChild("SeaEvents")
+        if seaEvents then containers[#containers + 1] = seaEvents end
+        local seaBeasts = Workspace:FindFirstChild("SeaBeasts")
+        if seaBeasts then containers[#containers + 1] = seaBeasts end
+
+        local char = LocalPlayer.Character
+        local playerRoot = char and char:FindFirstChild("HumanoidRootPart")
+        if not playerRoot then return {} end
+
+        local targets, seen = {}, {}
+        for _, container in ipairs(containers) do
+            for _, model in ipairs(container:GetChildren()) do
+                if model:IsA("Model") and not seen[model] then
+                    seen[model] = true
+                    if Runtime.IsSeaEventFightSelected(model) then
+                        local humanoid = model:FindFirstChildOfClass("Humanoid")
+                        local healthValue = model:FindFirstChild("Health")
+                        local health = humanoid and humanoid.Health
+                            or (healthValue and healthValue:IsA("ValueBase") and tonumber(healthValue.Value))
+                        local targetRoot = model:FindFirstChild("HumanoidRootPart")
+                            or model:FindFirstChild("Leviathan Segment")
+                            or model:FindFirstChild("Engine")
+                            or model.PrimaryPart
+                        if targetRoot and targetRoot:IsA("BasePart") and health and health > 0 then
+                            local distance = (targetRoot.Position - playerRoot.Position).Magnitude
+                            if distance <= 5000 then
+                                targets[#targets + 1] = {
+                                    Model = model,
+                                    Root = targetRoot,
+                                    Humanoid = humanoid,
+                                    Category = Runtime.SeaEventGetCategory(model),
+                                    Distance = distance,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(targets, function(a, b) return a.Distance < b.Distance end)
+        return targets
+    end
+
+    local function EquipSeaEventStyle(character, humanoid)
+        local style = tostring(_G.SeaEventCombatStyle or "Auto")
+        local containers = { character, LocalPlayer:FindFirstChild("Backpack") }
+        local current = character and character:FindFirstChildOfClass("Tool")
+        if style == "Auto" and current then return current end
+        local preferred = style == "Auto"
+            and {"Melee", "Sword", "Blox Fruit", "Gun"}
+            or {style}
+        for _, wanted in ipairs(preferred) do
+            for _, container in ipairs(containers) do
+                if container then
+                    for _, tool in ipairs(container:GetChildren()) do
+                        if tool:IsA("Tool") and tostring(tool.ToolTip) == wanted then
+                            if tool.Parent ~= character then
+                                pcall(function() humanoid:EquipTool(tool) end)
+                            end
+                            return tool
+                        end
+                    end
+                end
+            end
+        end
+        return current
+    end
+
+    local function TapSkill(keyName)
+        if not VIM then return false end
+        local keyCode = Enum.KeyCode[keyName]
+        if not keyCode then return false end
+        local ok = pcall(function()
+            VIM:SendKeyEvent(true, keyCode, false, game)
+            task.wait(0.055)
+            VIM:SendKeyEvent(false, keyCode, false, game)
+        end)
+        return ok
+    end
+
+    local controllerRunning = false
+    local controllerGeneration = 0
+    local seaNoclipActive = false
+
+    local function ReleaseSeaFlight()
+        Runtime.SeaEventAimTarget = nil
+        if seaNoclipActive then
+            seaNoclipActive = false
+            CharacterNoclipRelease("SeaEvent")
+        end
+        if not (_G.AutoBone or _G.RaidAutoComplete or _G.RaidInstantKill45) then
+            ClearRaidFlight()
+        end
+    end
+
+    local function StartSeaEventController()
+        if controllerRunning then return end
+        controllerRunning = true
+        controllerGeneration = controllerGeneration + 1
+        local generation = controllerGeneration
+        SpawnTracked(function()
+            local ownedBoat, boatSeat, boatRoot
+            local routeDirection, routeOrigin
+            local lastBuyAttempt = 0
+            local lastSkillAt = 0
+            local skillIndex = 0
+            local lastStyleEquip = 0
+            while RuntimeAlive() and controllerGeneration == generation
+                and (_G.SeaEventAutoBoat == true or _G.SeaEventAutoFight == true) do
+
+                local targets = {}
+                if _G.SeaEventAutoFight == true then
+                    local conflict = _G.AutoBone == true or _G.RaidAutoComplete == true
+                        or _G.RaidInstantKill45 == true or _G.Fly == true
+                    if conflict then
+                        ReleaseBoatKeys()
+                        ReleaseSeaFlight()
+                        SeaEventNotify("Sea Event", "Désactive Auto Bone, Auto Raid et Fly normal avant Auto Fight : ces fonctions partagent le déplacement du personnage.", 10)
+                    else
+                        targets = GetSeaEventTargets()
+                    end
+                end
+                local target = targets[1]
+
+                if target and _G.SeaEventAutoFight == true then
+                    ReleaseBoatKeys()
+                    local char = LocalPlayer.Character
+                    local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+                    local root = char and char:FindFirstChild("HumanoidRootPart")
+                    if humanoid and root and humanoid.Health > 0 then
+                        if humanoid.SeatPart then
+                            humanoid.Sit = false
+                            task.wait(0.12)
+                        end
+                        local positionMover, orientationMover = EnsureRaidFlight(root)
+                        if positionMover and orientationMover then
+                            if not seaNoclipActive then
+                                seaNoclipActive = true
+                                CharacterNoclipAcquire("SeaEvent")
+                            end
+                            Runtime.SeaEventAimTarget = target.Root
+                            positionMover.Position = target.Root.Position + Vector3.new(0, 24, 0)
+                            orientationMover.CFrame = CFrame.lookAt(root.Position, target.Root.Position)
+                            local distance = (target.Root.Position - root.Position).Magnitude
+                            if distance <= 80 then
+                                if os.clock() - lastStyleEquip >= 1 then
+                                    EquipSeaEventStyle(char, humanoid)
+                                    lastStyleEquip = os.clock()
+                                end
+                                local selectedSkills = _G.SeaEventSkills
+                                if type(selectedSkills) == "table" and #selectedSkills > 0
+                                    and os.clock() - lastSkillAt >= 0.38 then
+                                    skillIndex = (skillIndex % #selectedSkills) + 1
+                                    local keyName = selectedSkills[skillIndex]
+                                    if TapSkill(keyName) then
+                                        lastSkillAt = os.clock()
+                                    else
+                                        SeaEventNotify("Sea Event", "L'envoi des touches de compétence n'est pas disponible dans cet executor.", 10)
+                                        lastSkillAt = os.clock() + 2
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    SeaEventNotify("Sea Event", "Combat automatique : " .. tostring(target.Category) .. " | " .. tostring(target.Model.Name), 6)
+                else
+                    ReleaseSeaFlight()
+                    if _G.SeaEventAutoBoat == true then
+                        local char = LocalPlayer.Character
+                        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+                        local root = char and char:FindFirstChild("HumanoidRootPart")
+                        local foundBoat, foundSeat, foundRoot = FindOwnedBoat()
+                        if foundBoat ~= ownedBoat then
+                            ReleaseBoatKeys()
+                            ownedBoat, boatSeat, boatRoot = foundBoat, foundSeat, foundRoot
+                            routeDirection, routeOrigin = nil, nil
+                        end
+
+                        if not ownedBoat then
+                            ReleaseBoatKeys()
+                            if _G.SeaEventAutoBuyBoat == true and os.clock() - lastBuyAttempt >= 25 then
+                                lastBuyAttempt = os.clock()
+                                BuySelectedBoat()
+                            elseif os.clock() - lastBuyAttempt >= 20 then
+                                SeaEventNotify("Sea Event", "Aucun bateau à ton nom. Utilise Buy Boat ou active Auto Buy Boat (près d'un Shipwright).", 12)
+                                lastBuyAttempt = os.clock()
+                            end
+                        elseif humanoid and root and boatSeat and boatRoot then
+                            if humanoid.SeatPart ~= boatSeat then
+                                ReleaseBoatKeys()
+                                local distance = (boatSeat.Position - root.Position).Magnitude
+                                if distance > 12 then
+                                    humanoid:MoveTo(boatSeat.Position)
+                                else
+                                    pcall(function() boatSeat:Sit(humanoid) end)
+                                    if not humanoid.SeatPart then humanoid.Sit = true end
+                                end
+                            else
+                                if not routeDirection then
+                                    routeDirection = GetOutwardDirection(boatRoot, boatSeat)
+                                    routeOrigin = boatRoot.Position
+                                end
+                                if not VIM then
+                                    ReleaseBoatKeys()
+                                    SeaEventNotify("Sea Event", "VirtualInputManager indisponible : Auto Boat ne peut pas piloter le siège avec les touches normales.", 12)
+                                else
+                                    SetBoatKey("W", true)
+                                    local look = boatSeat.CFrame.LookVector
+                                    local crossY = look:Cross(routeDirection).Y
+                                    if crossY < -0.075 then
+                                        SetBoatKey("D", true)
+                                        SetBoatKey("A", false)
+                                    elseif crossY > 0.075 then
+                                        SetBoatKey("A", true)
+                                        SetBoatKey("D", false)
+                                    else
+                                        SetBoatKey("A", false)
+                                        SetBoatKey("D", false)
+                                    end
+                                    local routeDistance = tonumber(_G.SeaEventRouteDistance) or 8000
+                                    if routeOrigin and (boatRoot.Position - routeOrigin).Magnitude >= routeDistance then
+                                        routeOrigin = boatRoot.Position
+                                        routeDirection = GetOutwardDirection(boatRoot, boatSeat)
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        ReleaseBoatKeys()
+                        ownedBoat, boatSeat, boatRoot = nil, nil, nil
+                        routeDirection, routeOrigin = nil, nil
+                    end
+                end
+                task.wait(0.15)
+            end
+
+            ReleaseBoatKeys()
+            ReleaseSeaFlight()
+            controllerRunning = false
+        end)
+    end
+
+    local previousCleanup = Runtime.Cleanup
+    Runtime.Cleanup = function()
+        _G.SeaEventAutoBoat = false
+        _G.SeaEventAutoFight = false
+        controllerGeneration = controllerGeneration + 1
+        ReleaseBoatKeys()
+        ReleaseSeaFlight()
+        if type(previousCleanup) == "function" then pcall(previousCleanup) end
+    end
+
+    RJR["Sea Event"]:Section({ Title = "Boat" })
+    RJR["Sea Event"]:Dropdown({
+        Title = "Boat Type",
+        Values = BoatOptions,
+        Value = _G.SeaEventBoatType or "Guardian",
+        Callback = function(value)
+            _G.SeaEventBoatType = value
+            SaveConfiguration()
+        end
+    })
+    RJR["Sea Event"]:Button({
+        Title = "Buy Boat",
+        Callback = function()
+            BuySelectedBoat()
+        end
+    })
+    CreateToggleWithHotkey(RJR["Sea Event"], {
+        Title = "Auto Buy Boat if Missing",
+        Value = ConfigGet("SeaEventAutoBuyBoat"),
+        Callback = function(value)
+            _G.SeaEventAutoBuyBoat = value
+            SaveConfiguration()
+        end
+    }, "SeaEventAutoBuyBoat")
+    CreateToggleWithHotkey(RJR["Sea Event"], {
+        Title = "Auto Boat",
+        Description = "Rejoint le bateau possédé puis navigue à pleine accélération vers le large, en s'écartant de l'île la plus proche.",
+        Value = ConfigGet("SeaEventAutoBoat"),
+        Callback = function(value)
+            _G.SeaEventAutoBoat = value
+            if value then StartSeaEventController() else ReleaseBoatKeys() end
+            SaveConfiguration()
+        end
+    }, "SeaEventAutoBoat")
+    RJR["Sea Event"]:Slider({
+        Title = "Route refresh distance",
+        Min = 1000,
+        Max = 15000,
+        Default = tonumber(ConfigGet("SeaEventRouteDistance")) or 8000,
+        Rounding = 500,
+        Callback = function(value)
+            _G.SeaEventRouteDistance = value
+            SaveConfiguration()
+        end
+    })
+
+    RJR["Sea Event"]:Divider()
+    RJR["Sea Event"]:Section({ Title = "Event Selection" })
+    RJR["Sea Event"]:Dropdown({
+        Title = "Skip Events",
+        Description = "Ces événements ne seront jamais interrompus pour le combat, même s'ils figurent dans Fight Events.",
+        Values = EventOptions,
+        Value = type(ConfigGet("SeaEventSkipEvents")) == "table" and table.clone(ConfigGet("SeaEventSkipEvents")) or {},
+        Multi = true,
+        Callback = function(value)
+            _G.SeaEventSkipEvents = value
+            SaveConfiguration()
+        end
+    })
+    RJR["Sea Event"]:Dropdown({
+        Title = "Fight Events",
+        Description = "Le bateau s'arrête pour ces événements détectés et le personnage les attaque en vol. Skip Events est prioritaire.",
+        Values = FightOptions,
+        Value = type(ConfigGet("SeaEventFightEvents")) == "table" and table.clone(ConfigGet("SeaEventFightEvents")) or {},
+        Multi = true,
+        Callback = function(value)
+            _G.SeaEventFightEvents = value
+            SaveConfiguration()
+        end
+    })
+
+    RJR["Sea Event"]:Divider()
+    RJR["Sea Event"]:Section({ Title = "Auto Combat" })
+    CreateToggleWithHotkey(RJR["Sea Event"], {
+        Title = "Auto Fight Selected Events",
+        Description = "Vole vers les cibles marines sélectionnées, équipe le style choisi et envoie les compétences sélectionnées.",
+        Value = ConfigGet("SeaEventAutoFight"),
+        Callback = function(value)
+            _G.SeaEventAutoFight = value
+            if value then
+                if _G.AutoBone or _G.RaidAutoComplete or _G.RaidInstantKill45 or _G.Fly then
+                    SeaEventNotify("Sea Event", "Désactive Auto Bone, Auto Raid et Fly normal avant Auto Fight.", 8)
+                end
+                StartSeaEventController()
+            else
+                Runtime.SeaEventAimTarget = nil
+                ReleaseSeaFlight()
+            end
+            SaveConfiguration()
+        end
+    }, "SeaEventAutoFight")
+    RJR["Sea Event"]:Dropdown({
+        Title = "Combat Style",
+        Values = {"Auto", "Melee", "Sword", "Blox Fruit", "Gun"},
+        Value = ConfigGet("SeaEventCombatStyle") or "Auto",
+        Callback = function(value)
+            _G.SeaEventCombatStyle = value
+            SaveConfiguration()
+        end
+    })
+    RJR["Sea Event"]:Dropdown({
+        Title = "Skills",
+        Values = SkillOptions,
+        Value = type(ConfigGet("SeaEventSkills")) == "table" and table.clone(ConfigGet("SeaEventSkills")) or {"Z", "X", "C", "V", "F"},
+        Multi = true,
+        Callback = function(value)
+            _G.SeaEventSkills = value
+            SaveConfiguration()
+        end
+    })
+
+    if _G.SeaEventAutoBoat or _G.SeaEventAutoFight then
+        StartSeaEventController()
+    end
+end)
+
 -- Reprendre automatiquement le farm si les options étaient activées dans la config.
 UpdateRaidNoclip()
 if _G.RaidAutoComplete or _G.RaidInstantKill45 then
@@ -3534,6 +4091,15 @@ local function IsSkillSelected(skillName)
     return true
 end
 local function IsCurrentSkillEnabled()
+    if _G.SeaEventAutoFight == true then
+        local selected = _G.SeaEventSkills
+        if type(selected) == "table" then
+            for _, skill in ipairs(selected) do
+                if skill == LastSkillPressed then return true end
+            end
+            return false
+        end
+    end
     return IsSkillSelected(LastSkillPressed)
 end
 local mt = getrawmetatable(game)
@@ -6331,6 +6897,10 @@ local function IsOnScreen(part)
 end
 
 local function FindTarget()
+    if _G.SeaEventAutoFight == true then
+        local seaTarget = Runtime.SeaEventAimTarget
+        if seaTarget and seaTarget.Parent then return seaTarget end
+    end
     local method = _G.SilentAimMethod or "鼠标最近的玩家"
     local allow360 = _G.SilentAim360 == true
 
@@ -6561,7 +7131,7 @@ local TARGET_SCAN_INTERVAL = 0.05
 local lastScanAt = 0
 ConnectTracked(RunService.RenderStepped, function()
     if not RuntimeAlive() then return end
-    local wantAim = _G.SilentAimM1R or _G.SilentAimSkill
+    local wantAim = _G.SilentAimM1R or _G.SilentAimSkill or _G.SeaEventAutoFight
     if not wantAim and not _G.SilentAimShowLine then
         currentSilentAimTarget = nil
         aimPos, aimPosTarget, predictRoot = nil, nil, nil
@@ -6582,7 +7152,7 @@ ConnectTracked(RunService.RenderStepped, function()
         currentSilentAimTarget = nil
     end
     m1AimOn = _G.SilentAimM1R == true and currentSilentAimTarget ~= nil
-    skillAimOn = _G.SilentAimSkill == true
+    skillAimOn = _G.SilentAimSkill == true or _G.SeaEventAutoFight == true
     SkillAimHookActive = skillAimOn and _G.SilentAimTargetPos ~= nil
 
     local target = currentSilentAimTarget
