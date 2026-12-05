@@ -2005,12 +2005,28 @@ local function TriggerRaid()
         if not ok then
             ok = pcall(fireclickdetector, detector, 0)
         end
-        if ok then return true end
+        if ok then
+            -- Record the exact position on the summon platform after positioning
+            -- is complete. Auto Raid must wait for the game's actual teleport.
+            local launchCharacter = LocalPlayer.Character
+            local launchRoot = launchCharacter and launchCharacter:FindFirstChild("HumanoidRootPart")
+            Runtime.RaidLaunchOrigin = launchRoot and launchRoot.Position or nil
+            Runtime.RaidLaunchRequestedAt = os.clock()
+            Runtime.RaidLaunchPending = true
+            return true
+        end
     end
 
     if prompt and type(fireproximityprompt) == "function" then
         local ok = pcall(fireproximityprompt, prompt)
-        if ok then return true end
+        if ok then
+            local launchCharacter = LocalPlayer.Character
+            local launchRoot = launchCharacter and launchCharacter:FindFirstChild("HumanoidRootPart")
+            Runtime.RaidLaunchOrigin = launchRoot and launchRoot.Position or nil
+            Runtime.RaidLaunchRequestedAt = os.clock()
+            Runtime.RaidLaunchPending = true
+            return true
+        end
     end
 
     if World1 and not World2 and not World3 then
@@ -2380,8 +2396,8 @@ local function EnsureRaidFlight(root)
         alignPosition.ApplyAtCenterOfMass = true
         -- Keep rigidity off: MaxVelocity and Responsiveness then control
         -- smooth travel instead of letting the solver snap to each new target.
-        alignPosition.MaxVelocity = 80
-        alignPosition.Responsiveness = 30
+        alignPosition.MaxVelocity = 115
+        alignPosition.Responsiveness = 42
         alignPosition.RigidityEnabled = false
         alignPosition.Parent = root
 
@@ -2428,11 +2444,13 @@ local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallba
     -- for these MaxVelocity/Responsiveness limits to take effect.
     positionMover.RigidityEnabled = false
     if targetRoot and targetRoot.Parent then
-        positionMover.MaxVelocity = 78
-        positionMover.Responsiveness = 30
+        -- Faster combat approach without enabling rigid solver snapping.
+        positionMover.MaxVelocity = 115
+        positionMover.Responsiveness = 42
     else
-        positionMover.MaxVelocity = 135
-        positionMover.Responsiveness = 38
+        -- Higher cruise cap for travelling between raid islands.
+        positionMover.MaxVelocity = 170
+        positionMover.Responsiveness = 46
     end
     orientationMover.RigidityEnabled = false
     orientationMover.MaxAngularVelocity = 28
@@ -2701,6 +2719,40 @@ local function StartRaidFarmLoop()
                     return
                 end
 
+                -- Clicking the summon pad only requests a raid. The timer or
+                -- island markers can appear before the server moves the player.
+                -- Stay still until a real character position change confirms arrival.
+                if Runtime.RaidLaunchPending == true then
+                    local launchOrigin = Runtime.RaidLaunchOrigin
+                    local teleportedDistance = launchOrigin and (root.Position - launchOrigin).Magnitude or 0
+                    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+                    local mainGui = playerGui and playerGui:FindFirstChild("Main")
+                    local raidTimer = mainGui and mainGui:FindFirstChild("Timer")
+                    local timerVisible = raidTimer and raidTimer:IsA("GuiObject") and raidTimer.Visible
+                    local arrivedInRaid = teleportedDistance >= 300
+                        and timerVisible == true
+                        and detectedIndex ~= nil
+                        and detectedIsland ~= nil
+
+                    if arrivedInRaid then
+                        Runtime.RaidLaunchPending = false
+                        Runtime.RaidLaunchOrigin = nil
+                        Runtime.RaidLaunchRequestedAt = nil
+                        RaidNotifyLimited("raid-teleport-confirmed",
+                            "Raid teleport confirmed. Auto Raid movement is starting.", 5)
+                    else
+                        ClearRaidFlight()
+                        -- Do not let residual physics carry the character away
+                        -- while the game is preparing the raid teleport.
+                        root.AssemblyLinearVelocity = Vector3.zero
+                        root.AssemblyAngularVelocity = Vector3.zero
+                        RaidNotifyLimited("raid-teleport-pending",
+                            "Raid accepted. Waiting for the game to teleport your character before starting Auto Raid.", 8)
+                        task.wait(0.25)
+                        return
+                    end
+                end
+
                 if not IsRaidCurrentlyActive() then
                     ClearRaidFlight()
                     lastTargetName = nil
@@ -2943,6 +2995,11 @@ CreateToggleWithHotkey(RJR["Raid"], {
     Value = ConfigGet("RaidAutoComplete"),
     Callback = function(v)
         _G.RaidAutoComplete = v
+        if not v then
+            Runtime.RaidLaunchPending = false
+            Runtime.RaidLaunchOrigin = nil
+            Runtime.RaidLaunchRequestedAt = nil
+        end
         UpdateRaidNoclip()
         if v then
             StartRaidFarmLoop()
