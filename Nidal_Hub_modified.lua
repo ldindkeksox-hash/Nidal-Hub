@@ -3495,13 +3495,15 @@ do
                     local humanoid = model:FindFirstChildOfClass("Humanoid")
                     local mobRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
                     if humanoid and humanoid.Health > 0 and mobRoot and mobRoot:IsA("BasePart") then
-                        -- Never pull NPCs from a different raid island or from
-                        -- nearby overworld areas into the current raid wave.
-                        local mobIslandIndex = GetRaidIslandIndexAtPosition(mobRoot.Position)
-                        if mobIslandIndex == activeIslandIndex then
-                            local fromPlayer = (mobRoot.Position - playerRoot.Position).Magnitude
-                            local fromAnchor = (mobRoot.Position - anchorPosition).Magnitude
-                            if fromPlayer <= RaidBringPlayerRange and fromAnchor <= RaidBringAnchorRange then
+                        -- Check distance first; only nearby candidates need the
+                        -- more expensive nearest-raid-island position lookup.
+                        local fromPlayer = (mobRoot.Position - playerRoot.Position).Magnitude
+                        local fromAnchor = (mobRoot.Position - anchorPosition).Magnitude
+                        if fromPlayer <= RaidBringPlayerRange and fromAnchor <= RaidBringAnchorRange then
+                            -- Never pull NPCs from a different raid island or
+                            -- nearby overworld areas into the current raid wave.
+                            local mobIslandIndex = GetRaidIslandIndexAtPosition(mobRoot.Position)
+                            if mobIslandIndex == activeIslandIndex then
                                 candidates[#candidates + 1] = {
                                     Model = model,
                                     Root = mobRoot,
@@ -3637,7 +3639,27 @@ do
                     RaidBringAnchorCFrame = nil
                 end
 
-                local target = GetNearestRaidEnemy(playerRoot, activeIslandIndex)
+                -- Keep the same living anchor while it remains on this island.
+                -- Otherwise, after NPCs have been grouped, the nearest-target
+                -- search could keep switching between clustered NPCs and make
+                -- the entire group drift in small circles.
+                local target
+                local anchorModel = RaidBringAnchorModel
+                if anchorModel and anchorModel.Parent then
+                    local anchorHumanoid = anchorModel:FindFirstChildOfClass("Humanoid")
+                    local anchorRoot = anchorModel:FindFirstChild("HumanoidRootPart") or anchorModel.PrimaryPart
+                    if anchorHumanoid and anchorHumanoid.Health > 0 and anchorRoot
+                        and GetRaidIslandIndexAtPosition(anchorRoot.Position) == activeIslandIndex then
+                        target = {
+                            Model = anchorModel,
+                            Root = anchorRoot,
+                            Humanoid = anchorHumanoid,
+                        }
+                    end
+                end
+                if not target then
+                    target = GetNearestRaidEnemy(playerRoot, activeIslandIndex)
+                end
                 if target and target.Root and target.Root.Parent then
                     if RaidBringAnchorModel ~= target.Model or not RaidBringAnchorCFrame
                         or (RaidBringAnchorCFrame.Position - target.Root.Position).Magnitude > 25 then
