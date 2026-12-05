@@ -2529,7 +2529,10 @@ local function GetNearestRaidEnemy(root, activeIslandIndex)
                     -- island. Without this check, a surviving/streamed NPC from
                     -- Island 1 can keep the farm anchored there after progress.
                     local enemyIslandIndex = GetRaidIslandIndexAtPosition(enemyRoot.Position)
+                    -- If Locations is momentarily absent, enemyIslandIndex is nil;
+                    -- allow the normal target scan while the island marker cache is used.
                     local belongsToActiveIsland = activeIslandIndex == nil
+                        or enemyIslandIndex == nil
                         or enemyIslandIndex == activeIslandIndex
                     if belongsToActiveIsland then
                         local distance = (enemyRoot.Position - root.Position).Magnitude
@@ -2654,6 +2657,8 @@ local function StartRaidFarmLoop()
         local lastTargetName = nil
         local lastIslandIndex = nil
         local raidProgressIndex = 0
+        local lastKnownRaidIslandIndex = nil
+        local lastKnownRaidIslandCFrame = nil
 
         while RuntimeAlive() and (_G.RaidAutoComplete or _G.RaidInstantKill45) do
             local stepOk, stepError = pcall(function()
@@ -2664,11 +2669,21 @@ local function StartRaidFarmLoop()
                 if detectedIndex then
                     raidProgressIndex = math.max(raidProgressIndex, detectedIndex)
                 end
-                local islandIndex = detectedIndex or (raidProgressIndex > 0 and raidProgressIndex or nil)
-                -- If the Locations folder briefly streams out during an island
-                -- transition, keep using the last known island marker instead
-                -- of hovering in place and waiting forever for detectedIsland.
-                local island = detectedIsland or (islandIndex and GetRaidIslandByIndex(islandIndex) or nil)
+                -- Never regress to an older marker if Roblox briefly replicates
+                -- an incomplete Locations folder during an island transition.
+                local highestSeenIndex = math.max(detectedIndex or 0, raidProgressIndex)
+                local islandIndex = highestSeenIndex > 0 and highestSeenIndex or nil
+                local island = islandIndex and GetRaidIslandByIndex(islandIndex) or nil
+                if detectedIsland and detectedIndex == islandIndex then
+                    island = detectedIsland
+                end
+                local islandCFrame = GetRaidIslandCFrame(island)
+                if islandCFrame then
+                    lastKnownRaidIslandIndex = islandIndex
+                    lastKnownRaidIslandCFrame = islandCFrame
+                elseif lastKnownRaidIslandIndex == islandIndex then
+                    islandCFrame = lastKnownRaidIslandCFrame
+                end
                 local shouldMove = _G.RaidAutoComplete == true
                     or (_G.RaidInstantKill45 == true and (islandIndex == 4 or islandIndex == 5))
 
@@ -2691,6 +2706,8 @@ local function StartRaidFarmLoop()
                     lastTargetName = nil
                     lastIslandIndex = nil
                     raidProgressIndex = 0
+                    lastKnownRaidIslandIndex = nil
+                    lastKnownRaidIslandCFrame = nil
                     RaidNotifyLimited("waiting-raid", "Auto Raid est activé, mais aucun raid n'est détecté. Entre dans la salle et démarre le raid ; en Second Sea, la porte du Laboratory doit être ouverte.", 12)
                     task.wait(0.4)
                     return
@@ -2733,18 +2750,15 @@ local function StartRaidFarmLoop()
                     -- current wave has been cleared. Wait over the CURRENT
                     -- highest marker; never guess Island N+1, because it may not
                     -- exist yet and guessing caused the previous stuck behavior.
-                    if islandIndex and island then
-                        local currentIslandCFrame = GetRaidIslandCFrame(island)
-                        if currentIslandCFrame then
-                            -- Public raid farms consistently route to the highest
-                            -- unlocked marker with an offset above and outside its center.
-                            local islandWaypoint = currentIslandCFrame:PointToWorldSpace(Vector3.new(0, 70, 100))
-                            SetRaidFlightTarget(root, island, nil, 70, islandWaypoint)
-                            RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
-                        else
-                            SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
-                            RaidNotifyLimited("island-position-missing", "Marqueur de l'île " .. tostring(islandIndex) .. " détecté, mais son point de déplacement est introuvable.", 8)
-                        end
+                    if islandIndex and islandCFrame then
+                        -- Route to the latest unlocked island marker, including
+                        -- its cached CFrame if the marker temporarily streams out.
+                        local islandWaypoint = islandCFrame:PointToWorldSpace(Vector3.new(0, 70, 100))
+                        SetRaidFlightTarget(root, island or ("Island " .. tostring(islandIndex)), nil, 70, islandWaypoint)
+                        RaidNotifyLimited("waiting-wave-" .. tostring(islandIndex), "Île " .. tostring(islandIndex) .. " nettoyée. En attente du déblocage de l'île suivante...", 8)
+                    elseif islandIndex then
+                        SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
+                        RaidNotifyLimited("island-position-missing", "Marqueur de l'île " .. tostring(islandIndex) .. " détecté, mais son point de déplacement est introuvable.", 8)
                     elseif raidProgressIndex > 0 and raidProgressIndex < 5 then
                         SetRaidFlightTarget(root, nil, nil, 8, root.Position + Vector3.new(0, 8, 0))
                         RaidNotifyLimited("waiting-island-marker", "En attente du marqueur de l'île suivante après l'île " .. tostring(raidProgressIndex) .. "...", 8)
