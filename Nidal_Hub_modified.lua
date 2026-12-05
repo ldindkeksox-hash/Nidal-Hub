@@ -2440,7 +2440,7 @@ local function EnsureRaidFlight(root)
     return position, orientation
 end
 
--- Keep a fixed hover point for each target instead of chasing every NPC movement.
+-- Hold a stable overhead point for each target while smoothly following meaningful movement.
 -- Face the target on the horizontal plane so the character never pitches downward.
 local function SetRaidFlightTarget(root, targetModel, targetRoot, height, fallbackPosition)
     local positionMover, orientationMover = EnsureRaidFlight(root)
