@@ -2105,6 +2105,12 @@ local function StartAutoRaidLaunchLoop()
                             Content = "Could not identify the yellow raid platform at Castle on the Sea. Stand on one of the yellow platforms and retry.",
                             Duration = 7
                         })
+                    elseif result == "chipequipped" then
+                        WindUI:Notify({
+                            Title = "Raid",
+                            Content = "The raid chip is still equipped. It must be in your Backpack before the start button can be activated.",
+                            Duration = 6
+                        })
                     elseif result == "wrongsea" then
                         WindUI:Notify({
                             Title = "Raid",
