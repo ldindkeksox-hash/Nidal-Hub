@@ -7305,34 +7305,39 @@ CreateToggleWithHotkey(RJR[L("Teleport")], {
     end
 }, "TeleportPly")
 
-local ChaseAPI = { Start = nil, Stop = nil, HotkeyTarget = nil }
+local ChaseAPI = {
+    Start = nil,
+    Stop = nil,
+    HotkeyTarget = nil,
+    Config = {
+        snapDist = 70,
+        snapInterval = 0.01,
+        predictLead = 0.18,
+        sampleInterval = 0.08,
+    },
+    Active = nil,
+    Connection = nil,
+    LastSnap = 0,
+    Sample = nil,
+}
 
 do
 
-local ChaseCFG = {
-    snapDist       = 70,
-    snapInterval   = 0.01,
-    predictLead    = 0.18,
-    sampleInterval = 0.08,
-}
-
-local ChaseActive = nil
-local ChaseConn = nil
-local ChaseLastSnap = 0
-local ChaseSample = nil
-
-local function ChaseStop()
-    if ChaseConn then ChaseConn:Disconnect() ChaseConn = nil end
+function ChaseAPI.Stop()
+    if ChaseAPI.Connection then
+        ChaseAPI.Connection:Disconnect()
+        ChaseAPI.Connection = nil
+    end
     StopTween()
-    ChaseActive = nil
-    ChaseSample = nil
+    ChaseAPI.Active = nil
+    ChaseAPI.Sample = nil
 end
 
-local function ChaseStart(mode)
-    ChaseStop()
-    ChaseActive = mode
-    ChaseConn = ConnectTracked(RunService.Stepped, function()
-        if not ChaseActive then return end
+function ChaseAPI.Start(mode)
+    ChaseAPI.Stop()
+    ChaseAPI.Active = mode
+    ChaseAPI.Connection = ConnectTracked(RunService.Stepped, function()
+        if not ChaseAPI.Active then return end
         local myChar = LocalPlayer.Character
         local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
         local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
@@ -7341,13 +7346,13 @@ local function ChaseStart(mode)
         end
 
         local tH = nil
-        if ChaseActive == "player" then
+        if ChaseAPI.Active == "player" then
             local tPlr = Players:FindFirstChild(_G.SelectPly)
             tH = tPlr and tPlr.Character and tPlr.Character:FindFirstChild("HumanoidRootPart")
-        elseif ChaseActive == "hotkey" then
+        elseif ChaseAPI.Active == "hotkey" then
             local tPlr = ChaseAPI.HotkeyTarget
             tH = tPlr and tPlr.Parent and tPlr.Character and tPlr.Character:FindFirstChild("HumanoidRootPart")
-        elseif ChaseActive == "nearest" then
+        elseif ChaseAPI.Active == "nearest" then
             local bestDist = math.huge
             for _, p in ipairs(Players:GetPlayers()) do
                 if p ~= LocalPlayer then
@@ -7369,24 +7374,24 @@ local function ChaseStart(mode)
 
         local vel = Vector3.zero
         local now = tick()
-        if ChaseSample then
-            local dt = now - ChaseSample.t
-            if dt > 0 and dt < 1 and (targetPos - ChaseSample.pos).Magnitude <= 500 then
-                vel = (targetPos - ChaseSample.pos) / dt
+        if ChaseAPI.Sample then
+            local dt = now - ChaseAPI.Sample.t
+            if dt > 0 and dt < 1 and (targetPos - ChaseAPI.Sample.pos).Magnitude <= 500 then
+                vel = (targetPos - ChaseAPI.Sample.pos) / dt
             end
         end
-        if not ChaseSample or now - ChaseSample.t >= ChaseCFG.sampleInterval then
-            ChaseSample = { pos = targetPos, t = now }
+        if not ChaseAPI.Sample or now - ChaseAPI.Sample.t >= ChaseAPI.Config.sampleInterval then
+            ChaseAPI.Sample = { pos = targetPos, t = now }
         end
 
         local off = Vector3.new(_G.TeleportOffsetX, _G.TeleportOffsetY, _G.TeleportOffsetZ)
 
-        if dist <= ChaseCFG.snapDist then
+        if dist <= ChaseAPI.Config.snapDist then
             StopTween()
             myHRP.AssemblyLinearVelocity = Vector3.zero
-            if now - ChaseLastSnap >= ChaseCFG.snapInterval then
-                ChaseLastSnap = now
-                pcall(function() myHRP.CFrame = tH.CFrame + vel * ChaseCFG.predictLead + off end)
+            if now - ChaseAPI.LastSnap >= ChaseAPI.Config.snapInterval then
+                ChaseAPI.LastSnap = now
+                pcall(function() myHRP.CFrame = tH.CFrame + vel * ChaseAPI.Config.predictLead + off end)
             end
         else
             topos(tH.CFrame + off, GetTweenSpeed())
@@ -7394,10 +7399,7 @@ local function ChaseStart(mode)
     end)
 end
 
-ChaseAPI.Start = ChaseStart
-ChaseAPI.Stop = ChaseStop
-
-local Lock2Toggle = CreateToggleWithHotkey(RJR[L("Teleport")], {
+ChaseAPI.Lock2Toggle = CreateToggleWithHotkey(RJR[L("Teleport")], {
     Title = L("Lock 2"),
     Value = _G.Lock2,
     Callback = function(value)
@@ -7409,27 +7411,27 @@ local Lock2Toggle = CreateToggleWithHotkey(RJR[L("Teleport")], {
                 return
             end
             _G.TweenNearest = false
-            ChaseStart("player")
+            ChaseAPI.Start("player")
             WindUI:Notify({ Title = L("Lock 2 Started"), Content = L("Smooth chase, auto lock when close"), Duration = 2 })
         else
-            ChaseStop()
+            ChaseAPI.Stop()
             WindUI:Notify({ Title = L("Lock 2 Stopped"), Content = L("Stopped locking target"), Duration = 2 })
         end
         SaveConfiguration()
     end
 }, "Lock2")
 
-local NearestToggle = CreateToggleWithHotkey(RJR[L("Teleport")], {
+ChaseAPI.NearestToggle = CreateToggleWithHotkey(RJR[L("Teleport")], {
     Title = L("TP to Nearest Player"),
     Value = _G.TweenNearest,
     Callback = function(value)
         _G.TweenNearest = value
         if value then
             _G.Lock2 = false
-            ChaseStart("nearest")
+            ChaseAPI.Start("nearest")
             WindUI:Notify({ Title = L("Nearest TP Started"), Content = L("Smoothly chases the nearest player"), Duration = 2 })
         else
-            ChaseStop()
+            ChaseAPI.Stop()
             WindUI:Notify({ Title = L("Nearest TP Stopped"), Content = L("Stopped locking target"), Duration = 2 })
         end
         SaveConfiguration()
@@ -7437,14 +7439,20 @@ local NearestToggle = CreateToggleWithHotkey(RJR[L("Teleport")], {
 }, "TweenNearest")
 
 pcall(function()
-    if Lock2Toggle.Unlock then Lock2Toggle:Unlock() end
-    if NearestToggle.Unlock then NearestToggle:Unlock() end
+    if ChaseAPI.Lock2Toggle and ChaseAPI.Lock2Toggle.Unlock then
+        ChaseAPI.Lock2Toggle:Unlock()
+    end
+    if ChaseAPI.NearestToggle and ChaseAPI.NearestToggle.Unlock then
+        ChaseAPI.NearestToggle:Unlock()
+    end
 end)
+ChaseAPI.Lock2Toggle = nil
+ChaseAPI.NearestToggle = nil
 
 if _G.Lock2 and _G.SelectPly ~= "" then
-    ChaseStart("player")
+    ChaseAPI.Start("player")
 elseif _G.TweenNearest then
-    ChaseStart("nearest")
+    ChaseAPI.Start("nearest")
 end
 end
 
