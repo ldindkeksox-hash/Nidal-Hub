@@ -7907,20 +7907,32 @@ SpawnTracked(function()
 
     local function TryModelInteraction(model)
         if not model then return false end
+        local attempted = false
+
+        -- Trigger every available interaction on this resident. Some houses
+        -- expose more than one prompt or use a ClickDetector instead.
         for _, item in ipairs(model:GetDescendants()) do
             if item:IsA("ProximityPrompt") and item.Enabled then
+                attempted = true
                 if type(fireproximityprompt) == "function" then
-                    local ok = pcall(function() fireproximityprompt(item) end)
-                    if ok then return true end
+                    pcall(function()
+                        fireproximityprompt(item, math.max(0, item.HoldDuration))
+                    end)
                 end
             elseif item:IsA("ClickDetector") then
+                attempted = true
                 if type(fireclickdetector) == "function" then
-                    local ok = pcall(function() fireclickdetector(item) end)
-                    if ok then return true end
+                    pcall(function() fireclickdetector(item) end)
                 end
             end
         end
-        return TapInteract()
+
+        -- Keep the normal key interaction as a fallback even if an executor
+        -- reports that firing a prompt succeeded without opening the dialogue.
+        TapInteract()
+        task.wait(0.12)
+        TapInteract()
+        return attempted
     end
 
     local function GetChristmasCompassButton()
@@ -7965,30 +7977,39 @@ SpawnTracked(function()
     local function FindNearbyRoomResident()
         local root = PlayerRoot()
         if not root then return nil, nil, math.huge end
+
         local map = Workspace:FindFirstChild("Map")
         local rooms = map and map:FindFirstChild("ChristmasChimneyRooms")
-        if not rooms then return nil, nil, math.huge end
+        local npcFolder = Workspace:FindFirstChild("NPCs")
+        local containers = {}
+        if rooms then table.insert(containers, rooms) end
+        if npcFolder then table.insert(containers, npcFolder) end
+        if #containers == 0 then return nil, nil, math.huge end
 
         local best, bestRoot, bestDistance = nil, nil, math.huge
-        -- The room template can be positioned far from the player's spawn point.
-        -- Search the full delivery-room area instead of the old 140-stud cutoff.
         local maximumDistance = 1800
-        for _, item in ipairs(rooms:GetDescendants()) do
-            if item:IsA("Model") and item ~= LocalPlayer.Character then
-                local humanoid = item:FindFirstChildOfClass("Humanoid")
-                local targetRoot = item:FindFirstChild("HumanoidRootPart") or item.PrimaryPart
-                local modelName = string.lower(tostring(item.Name or ""))
-                local knownEnemy = modelName == "elf"
-                    or modelName == "snowman"
-                    or modelName == "snowmen"
-                    or modelName == "krampus"
+        local seen = {}
 
-                if humanoid and targetRoot and humanoid.Health > 0
-                    and not knownEnemy
-                    and math.abs(targetRoot.Position.Y - root.Position.Y) <= 40 then
-                    local distance = (targetRoot.Position - root.Position).Magnitude
-                    if distance < bestDistance and distance <= maximumDistance then
-                        best, bestRoot, bestDistance = item, targetRoot, distance
+        for _, container in ipairs(containers) do
+            for _, item in ipairs(container:GetDescendants()) do
+                if item:IsA("Model") and item ~= LocalPlayer.Character and not seen[item] then
+                    seen[item] = true
+                    local humanoid = item:FindFirstChildOfClass("Humanoid")
+                    local targetRoot = FindModelRoot(item)
+                    local modelName = string.lower(tostring(item.Name or ""))
+                    local knownEnemy = modelName == "elf"
+                        or modelName == "snowman"
+                        or modelName == "snowmen"
+                        or modelName == "krampus"
+                        or string.find(modelName, "enemy", 1, true) ~= nil
+
+                    if humanoid and targetRoot and humanoid.Health > 0
+                        and not knownEnemy
+                        and math.abs(targetRoot.Position.Y - root.Position.Y) <= 55 then
+                        local distance = (targetRoot.Position - root.Position).Magnitude
+                        if distance < bestDistance and distance <= maximumDistance then
+                            best, bestRoot, bestDistance = item, targetRoot, distance
+                        end
                     end
                 end
             end
@@ -8142,10 +8163,17 @@ SpawnTracked(function()
                         StartOwnedMove(faceNpc, 130)
                     end
                     task.wait(0.5)
-                elseif resident and residentRoot and now - lastRoomInteract >= 1 then
-                    lastRoomInteract = now
-                    TryModelInteraction(resident)
-                    TapInteract()
+                elseif resident and residentRoot then
+                    -- Stop any residual approach tween before interacting.
+                    if activeRouteTween and ActiveTween == activeRouteTween
+                        and ActiveTween.PlaybackState == Enum.PlaybackState.Playing then
+                        StopTween()
+                    end
+                    activeRouteTween = nil
+                    if now - lastRoomInteract >= 0.65 then
+                        lastRoomInteract = now
+                        TryModelInteraction(resident)
+                    end
                 else
                     local ring, ringDistance = FindNearbyTalkRing()
                     if ring and ringDistance > 7 then
