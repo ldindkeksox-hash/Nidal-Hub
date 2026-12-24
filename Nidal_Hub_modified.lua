@@ -636,7 +636,477 @@ local RJR = {
     [L("Shop")]     = Window:Tab({ Title = L("Shop"), Icon = "shopping-bag" }),
     [L("Server")]   = Window:Tab({ Title = L("Server"), Icon = "server" }),
     [L("Settings")]     = Window:Tab({ Title = L("Settings"), Icon = "settings" }),
+    ["Christmas"] = Window:Tab({ Title = "Christmas", Icon = "gift" }),
 }
+
+-- Nidal Hub | Christmas delivery reconnaissance V2
+-- Diagnostic only: this build does not teleport, trigger prompts, click UI,
+-- or invoke undocumented remotes. It records the game's real delivery flow.
+do
+    local ChristmasTab = RJR["Christmas"]
+    local State = {
+        Watching = false,
+        Logs = {},
+        Connections = {},
+        HookedPrompts = setmetatable({}, { __mode = "k" }),
+        HookedGui = setmetatable({}, { __mode = "k" }),
+        Snapshots = {},
+        Calibration = { Chimneys = {}, ResidentRings = {} },
+    }
+
+    local Keywords = {
+        "santa", "chimney", "house", "home", "roof", "resident", "present",
+        "gift", "sack", "delivery", "quest", "interact", "candy", "coal",
+        "shipment", "guard", "northpole", "christmas", "elf", "fruitdealer",
+        "parler", "livrer", "cadeau", "maison", "chemin", "donner"
+    }
+
+    local function Normalize(value)
+        return string.lower(tostring(value or "")):gsub("[^%w]", "")
+    end
+
+    local function HasKeyword(value)
+        local text = Normalize(value)
+        for _, keyword in ipairs(Keywords) do
+            if string.find(text, keyword, 1, true) then return true end
+        end
+        return false
+    end
+
+    local function FullName(instance)
+        local ok, value = pcall(function() return instance:GetFullName() end)
+        return ok and value or tostring(instance)
+    end
+
+    local function Log(message)
+        local line = os.date("%H:%M:%S") .. " | " .. tostring(message)
+        State.Logs[#State.Logs + 1] = line
+        if #State.Logs > 1200 then table.remove(State.Logs, 1) end
+        warn("[Nidal Christmas V2] " .. line)
+    end
+
+    local function Notify(message, duration)
+        WindUI:Notify({
+            Title = "Nidal Hub | Christmas V2",
+            Content = tostring(message),
+            Duration = duration or 4,
+        })
+        Log(message)
+    end
+
+    local function GetRoot()
+        local character = LocalPlayer.Character
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        return character, root
+    end
+
+    local function GetPosition(instance)
+        if instance:IsA("BasePart") then
+            return instance.Position
+        elseif instance:IsA("Attachment") then
+            return instance.WorldPosition
+        elseif instance:IsA("Model") then
+            local ok, cf = pcall(function()
+                local boxCFrame = instance:GetBoundingBox()
+                return boxCFrame
+            end)
+            if ok and cf then return cf.Position end
+        end
+        return nil
+    end
+
+    local function GetPromptPosition(prompt)
+        local parent = prompt.Parent
+        if parent and parent:IsA("Attachment") then return parent.WorldPosition end
+        if parent and parent:IsA("BasePart") then return parent.Position end
+        local part = parent and parent:FindFirstChildWhichIsA("BasePart", true)
+        return part and part.Position or nil
+    end
+
+    local function DescribePrompt(prompt)
+        local position = GetPromptPosition(prompt)
+        local _, root = GetRoot()
+        local distance = position and root and (position - root.Position).Magnitude or nil
+        return string.format(
+            "PROMPT | %s | Action=%q | Object=%q | Enabled=%s | Hold=%.2f | MaxDist=%.1f | LOS=%s | Distance=%s",
+            FullName(prompt), tostring(prompt.ActionText), tostring(prompt.ObjectText),
+            tostring(prompt.Enabled), tonumber(prompt.HoldDuration) or 0,
+            tonumber(prompt.MaxActivationDistance) or 0,
+            tostring(prompt.RequiresLineOfSight),
+            distance and string.format("%.1f", distance) or "n/a"
+        )
+    end
+
+    local function DescribeWorld(instance)
+        local line = "WORLD | " .. instance.ClassName .. " | " .. FullName(instance)
+        if instance:IsA("BasePart") then
+            line = line .. string.format(
+                " | Pos=(%.2f, %.2f, %.2f) | Size=(%.2f, %.2f, %.2f)",
+                instance.Position.X, instance.Position.Y, instance.Position.Z,
+                instance.Size.X, instance.Size.Y, instance.Size.Z
+            )
+        elseif instance:IsA("Model") then
+            local ok, cf, size = pcall(function()
+                local boxCFrame, boxSize = instance:GetBoundingBox()
+                return boxCFrame, boxSize
+            end)
+            if ok and cf and size then
+                line = line .. string.format(
+                    " | BoxPos=(%.2f, %.2f, %.2f) | BoxSize=(%.2f, %.2f, %.2f)",
+                    cf.Position.X, cf.Position.Y, cf.Position.Z, size.X, size.Y, size.Z
+                )
+            end
+        end
+        return line
+    end
+
+    local function GetInventoryLines()
+        local output = {}
+        local character = LocalPlayer.Character
+        local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+        for _, container in ipairs({ character, backpack }) do
+            if container then
+                for _, object in ipairs(container:GetChildren()) do
+                    if object:IsA("Tool") or object:IsA("Accessory") or object:IsA("Model") then
+                        output[#output + 1] = string.format(
+                            "CARRY | %s | %s | Parent=%s",
+                            object.ClassName, object.Name, FullName(container)
+                        )
+                    end
+                end
+            end
+        end
+        table.sort(output)
+        return output
+    end
+
+    local function GetValueLines()
+        local output = {}
+        local roots = {
+            LocalPlayer:FindFirstChild("Data"),
+            LocalPlayer:FindFirstChild("leaderstats"),
+        }
+        for _, root in ipairs(roots) do
+            if root then
+                for _, object in ipairs(root:GetDescendants()) do
+                    if object:IsA("ValueBase") and
+                        (HasKeyword(object.Name) or HasKeyword(tostring(object.Value))) then
+                        output[#output + 1] = string.format(
+                            "VALUE | %s | %s",
+                            FullName(object), tostring(object.Value)
+                        )
+                    end
+                end
+            end
+        end
+        table.sort(output)
+        return output
+    end
+
+    local function GetGuiLines()
+        local output = {}
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not playerGui then return output end
+        for _, item in ipairs(playerGui:GetDescendants()) do
+            if item:IsA("TextLabel") or item:IsA("TextButton") or item:IsA("TextBox") then
+                local text = tostring(item.Text or "")
+                if HasKeyword(item.Name) or HasKeyword(text) then
+                    output[#output + 1] = string.format(
+                        "GUI | %s | Visible=%s | Active=%s | Text=%q",
+                        FullName(item), tostring(item.Visible), tostring(item.Active), text
+                    )
+                end
+            end
+        end
+        table.sort(output)
+        return output
+    end
+
+    local function ScanNorthPole()
+        local _, root = GetRoot()
+        if not root then
+            Notify("Personnage introuvable. Entre dans le jeu puis relance le scan.", 5)
+            return
+        end
+        Log("========== NORTH POLE SCAN ==========")
+        Log(string.format("PLACE=%s | JOB=%s | POS=(%.2f, %.2f, %.2f)",
+            tostring(game.PlaceId), tostring(game.JobId),
+            root.Position.X, root.Position.Y, root.Position.Z))
+        local candidates, prompts, clicks = 0, 0, 0
+        for _, instance in ipairs(Workspace:GetDescendants()) do
+            if instance:IsA("ProximityPrompt") then
+                prompts = prompts + 1
+                Log(DescribePrompt(instance))
+            elseif instance:IsA("ClickDetector") then
+                clicks = clicks + 1
+                Log("CLICK | " .. FullName(instance) ..
+                    " | MaxDistance=" .. tostring(instance.MaxActivationDistance))
+            elseif HasKeyword(instance.Name) and
+                (instance:IsA("Model") or instance:IsA("BasePart") or instance:IsA("Folder")) then
+                candidates = candidates + 1
+                if candidates <= 250 then Log(DescribeWorld(instance)) end
+            end
+        end
+        Log("========== GUI TEXT ==========")
+        local gui = GetGuiLines()
+        for i = 1, math.min(#gui, 120) do Log(gui[i]) end
+        Log("========== PLAYER VALUES / CARRY ==========")
+        for _, line in ipairs(GetInventoryLines()) do Log(line) end
+        for _, line in ipairs(GetValueLines()) do Log(line) end
+        Log("========== END SCAN ==========")
+        Notify(string.format("Scan terminé : %d objets, %d prompts, %d ClickDetectors. Consulte F9 ou copie le rapport.",
+            candidates, prompts, clicks), 7)
+    end
+
+    local function Snapshot(label)
+        local _, root = GetRoot()
+        local snap = {
+            Time = os.date("%Y-%m-%d %H:%M:%S"),
+            Position = root and tostring(root.Position) or "n/a",
+            Carry = GetInventoryLines(),
+            Values = GetValueLines(),
+            Gui = GetGuiLines(),
+        }
+        State.Snapshots[label] = snap
+        Log("========== SNAPSHOT " .. label .. " ==========")
+        Log("POSITION | " .. snap.Position)
+        for _, line in ipairs(snap.Carry) do Log(line) end
+        for _, line in ipairs(snap.Values) do Log(line) end
+        for _, line in ipairs(snap.Gui) do Log(line) end
+        Log("========== END SNAPSHOT ==========")
+        Notify("Capture enregistrée : " .. label, 4)
+    end
+
+    local function CompareSnapshots(beforeLabel, afterLabel)
+        local before, after = State.Snapshots[beforeLabel], State.Snapshots[afterLabel]
+        if not before or not after then
+            Notify("Il manque une capture avant ou après cette étape.", 5)
+            return
+        end
+        local seen, changes = {}, 0
+        for _, line in ipairs(before.Carry) do seen[line] = true end
+        Log("========== DIFF " .. beforeLabel .. " -> " .. afterLabel .. " ==========")
+        for _, line in ipairs(after.Carry) do
+            if not seen[line] then Log("NEW " .. line); changes = changes + 1 end
+        end
+        seen = {}
+        for _, line in ipairs(before.Values) do seen[line] = true end
+        for _, line in ipairs(after.Values) do
+            if not seen[line] then Log("VALUE CHANGE/NEW " .. line); changes = changes + 1 end
+        end
+        Log("========== END DIFF ==========")
+        Notify("Comparaison terminée. Nouveaux éléments/changements : " .. tostring(changes), 5)
+    end
+
+    local function CapturePosition(kind)
+        local _, root = GetRoot()
+        if not root then
+            Notify("Personnage introuvable.", 3)
+            return
+        end
+        local entry = { CFrame = root.CFrame, Position = root.Position, Time = os.date("%H:%M:%S") }
+        if kind == "CHIMNEY" then
+            State.Calibration.Chimneys[#State.Calibration.Chimneys + 1] = entry
+        else
+            State.Calibration.ResidentRings[#State.Calibration.ResidentRings + 1] = entry
+        end
+        Log(string.format("CALIBRATION | %s | CFrame=%s", kind, tostring(root.CFrame)))
+        local nearby = {}
+        for _, prompt in ipairs(Workspace:GetDescendants()) do
+            if prompt:IsA("ProximityPrompt") then
+                local position = GetPromptPosition(prompt)
+                local distance = position and (position - root.Position).Magnitude or math.huge
+                if distance <= 65 then
+                    nearby[#nearby + 1] = { Prompt = prompt, Distance = distance }
+                end
+            end
+        end
+        table.sort(nearby, function(a, b) return a.Distance < b.Distance end)
+        for i = 1, math.min(#nearby, 12) do Log("NEARBY " .. DescribePrompt(nearby[i].Prompt)) end
+        Notify(kind == "CHIMNEY" and "Position du toit enregistrée." or "Position de l'anneau enregistrée.", 4)
+    end
+
+    local function AddConnection(connection)
+        if connection then State.Connections[#State.Connections + 1] = connection end
+    end
+
+    local function HookPrompt(prompt)
+        if State.HookedPrompts[prompt] then return end
+        State.HookedPrompts[prompt] = true
+        local ok, connection = pcall(function()
+            return prompt.Triggered:Connect(function(player)
+                Log("PROMPT TRIGGERED | Player=" ..
+                    tostring(player and player.Name or "unknown") .. " | " .. DescribePrompt(prompt))
+            end)
+        end)
+        if ok then AddConnection(connection) end
+        Log("PROMPT SEEN | " .. DescribePrompt(prompt))
+    end
+
+    local function HookGui(item)
+        if State.HookedGui[item] then return end
+        if not (item:IsA("TextLabel") or item:IsA("TextButton") or item:IsA("TextBox")) then return end
+        State.HookedGui[item] = true
+        local function emit()
+            if not item.Parent then return end
+            local text = tostring(item.Text or "")
+            if HasKeyword(item.Name) or HasKeyword(text) then
+                Log(string.format("GUI CHANGE | %s | Visible=%s | Active=%s | Text=%q",
+                    FullName(item), tostring(item.Visible), tostring(item.Active), text))
+            end
+        end
+        pcall(emit)
+        local ok, signal = pcall(function() return item:GetPropertyChangedSignal("Text") end)
+        if ok and signal then
+            local connected, connection = pcall(function() return signal:Connect(emit) end)
+            if connected then AddConnection(connection) end
+        end
+        if item:IsA("TextButton") and (HasKeyword(item.Name) or HasKeyword(item.Text)) then
+            local connected, connection = pcall(function()
+                return item.Activated:Connect(function()
+                    Log("GUI BUTTON ACTIVATED | " .. FullName(item) .. " | Text=" .. tostring(item.Text))
+                end)
+            end)
+            if connected then AddConnection(connection) end
+        end
+    end
+
+    local function StopWatcher()
+        State.Watching = false
+        for _, connection in ipairs(State.Connections) do
+            pcall(function() connection:Disconnect() end)
+        end
+        table.clear(State.Connections)
+        State.HookedPrompts = setmetatable({}, { __mode = "k" })
+        State.HookedGui = setmetatable({}, { __mode = "k" })
+        Notify("Surveillance arrêtée.", 3)
+    end
+
+    local function StartWatcher()
+        if State.Watching then
+            Notify("La surveillance est déjà active.", 3)
+            return
+        end
+        State.Watching = true
+        Log("========== LIVE WATCHER STARTED ==========")
+        for _, item in ipairs(Workspace:GetDescendants()) do
+            if item:IsA("ProximityPrompt") then HookPrompt(item) end
+        end
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if playerGui then
+            for _, item in ipairs(playerGui:GetDescendants()) do HookGui(item) end
+            AddConnection(playerGui.DescendantAdded:Connect(function(item)
+                if State.Watching then task.defer(function() if State.Watching then HookGui(item) end end) end
+            end))
+        end
+        AddConnection(Workspace.DescendantAdded:Connect(function(item)
+            if not State.Watching then return end
+            task.defer(function()
+                if not State.Watching then return end
+                if item:IsA("ProximityPrompt") then
+                    HookPrompt(item)
+                elseif item:IsA("ClickDetector") then
+                    Log("CLICK ADDED | " .. FullName(item))
+                elseif HasKeyword(item.Name) then
+                    Log(DescribeWorld(item))
+                end
+            end)
+        end))
+        local promptService = game:GetService("ProximityPromptService")
+        local okShown, shownSignal = pcall(function() return promptService.PromptShown end)
+        if okShown and shownSignal then
+            local ok, connection = pcall(function()
+                return shownSignal:Connect(function(prompt, inputType)
+                    if State.Watching then
+                        HookPrompt(prompt)
+                        Log("PROMPT SHOWN | Input=" .. tostring(inputType) .. " | " .. DescribePrompt(prompt))
+                    end
+                end)
+            end)
+            if ok then AddConnection(connection) end
+        end
+        local okHidden, hiddenSignal = pcall(function() return promptService.PromptHidden end)
+        if okHidden and hiddenSignal then
+            local ok, connection = pcall(function()
+                return hiddenSignal:Connect(function(prompt)
+                    if State.Watching then Log("PROMPT HIDDEN | " .. DescribePrompt(prompt)) end
+                end)
+            end)
+            if ok then AddConnection(connection) end
+        end
+        Notify("Watcher actif : effectue les étapes manuellement, une par une, pour identifier les vrais prompts et objets.", 7)
+    end
+
+    local function CopyReport()
+        local output = {
+            "NIDAL HUB - CHRISTMAS RECON V2",
+            "PlaceId=" .. tostring(game.PlaceId) .. " JobId=" .. tostring(game.JobId),
+            "--- LOGS ---",
+        }
+        for _, line in ipairs(State.Logs) do output[#output + 1] = line end
+        output[#output + 1] = "--- SNAPSHOTS ---"
+        for label, snap in pairs(State.Snapshots) do
+            output[#output + 1] = "SNAPSHOT " .. label .. " | " .. tostring(snap.Time) .. " | " .. tostring(snap.Position)
+            for _, line in ipairs(snap.Carry) do output[#output + 1] = line end
+            for _, line in ipairs(snap.Values) do output[#output + 1] = line end
+            for _, line in ipairs(snap.Gui) do output[#output + 1] = line end
+        end
+        output[#output + 1] = "--- CALIBRATION ---"
+        for _, item in ipairs(State.Calibration.Chimneys) do output[#output + 1] = "CHIMNEY | " .. tostring(item.CFrame) end
+        for _, item in ipairs(State.Calibration.ResidentRings) do output[#output + 1] = "RESIDENT_RING | " .. tostring(item.CFrame) end
+        local report = table.concat(output, "\n")
+        local copy = setclipboard or toclipboard or set_clipboard
+        if type(copy) == "function" then
+            local ok = pcall(copy, report)
+            Notify(ok and "Rapport copié dans le presse-papiers." or "Copie impossible : consulte la console F9.", 5)
+        else
+            Notify("Presse-papiers indisponible : consulte la console F9.", 5)
+        end
+        return report
+    end
+
+    ChristmasTab:Paragraph({
+        Title = "Update 31 | Santa delivery reconnaissance V2",
+        Desc = "Flow: talk to Santa -> jump through a chimney -> sack appears -> enter the house -> stand in the white ring -> interact with the resident. This tab records live prompts, UI, carried objects and positions before automation is enabled.",
+    })
+    ChristmasTab:Paragraph({
+        Title = "Diagnostic only",
+        Desc = "No automatic teleport, prompt firing, UI clicking or unknown remote calls are used. The old guessed V1 route is intentionally not included.",
+    })
+    ChristmasTab:Button({ Title = "Scan North Pole objects + prompts", Icon = "scan-search", Callback = ScanNorthPole })
+    ChristmasTab:Button({ Title = "Start live interaction watcher", Icon = "radio-tower", Callback = StartWatcher })
+    ChristmasTab:Button({ Title = "Stop live interaction watcher", Icon = "square", Callback = StopWatcher })
+
+    ChristmasTab:Section({ Title = "Step snapshots" })
+    ChristmasTab:Button({ Title = "Snapshot BEFORE talking to Santa", Icon = "camera", Callback = function() Snapshot("Before Santa") end })
+    ChristmasTab:Button({ Title = "Snapshot AFTER talking to Santa", Icon = "camera", Callback = function()
+        Snapshot("After Santa")
+        CompareSnapshots("Before Santa", "After Santa")
+    end })
+    ChristmasTab:Button({ Title = "Snapshot BEFORE chimney drop", Icon = "camera", Callback = function() Snapshot("Before Chimney") end })
+    ChristmasTab:Button({ Title = "Snapshot AFTER chimney drop / sack appears", Icon = "camera", Callback = function()
+        Snapshot("After Chimney")
+        CompareSnapshots("Before Chimney", "After Chimney")
+    end })
+    ChristmasTab:Button({ Title = "Snapshot inside white ring, before Interact", Icon = "camera", Callback = function() Snapshot("Before Resident") end })
+    ChristmasTab:Button({ Title = "Snapshot AFTER resident interaction / Candy", Icon = "camera", Callback = function()
+        Snapshot("After Resident")
+        CompareSnapshots("Before Resident", "After Resident")
+    end })
+
+    ChristmasTab:Section({ Title = "Position calibration" })
+    ChristmasTab:Button({ Title = "Capture current position: chimney / roof", Icon = "map-pin", Callback = function() CapturePosition("CHIMNEY") end })
+    ChristmasTab:Button({ Title = "Capture current position: resident white ring", Icon = "map-pin", Callback = function() CapturePosition("RESIDENT") end })
+
+    ChristmasTab:Section({ Title = "Report" })
+    ChristmasTab:Button({ Title = "Copy full diagnostic report", Icon = "copy", Callback = CopyReport })
+    ChristmasTab:Button({ Title = "Clear diagnostic log", Icon = "trash-2", Callback = function()
+        table.clear(State.Logs)
+        Notify("Journal effacé.", 3)
+    end })
+end
+
+
 local function ConfigGet(key)
     return _G[key]
 end
