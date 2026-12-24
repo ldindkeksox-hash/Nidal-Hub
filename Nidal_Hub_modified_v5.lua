@@ -7500,6 +7500,7 @@ SpawnTracked(function()
     local currentChimney = nil
     local currentAttemptAt = 0
     local currentEnteredRoom = false
+    local currentObjectiveCompleted = false
     local currentExitStartedAt = 0
     local santaAskedThisBatch = false
     local santaLastInteraction = 0
@@ -7780,6 +7781,7 @@ SpawnTracked(function()
         currentChimney = nil
         currentAttemptAt = 0
         currentEnteredRoom = false
+        currentObjectiveCompleted = false
         currentExitStartedAt = 0
         activeRouteTween = nil
         BonbonRouteBusy = false
@@ -7793,6 +7795,7 @@ SpawnTracked(function()
             end
             currentChimney = nil
             currentEnteredRoom = false
+            currentObjectiveCompleted = false
             activeRouteTween = nil
             BonbonRouteBusy = false
             santaAskedThisBatch = false
@@ -7818,6 +7821,7 @@ SpawnTracked(function()
             if currentChimney then currentEnteredRoom = true end
 
             if IsObjectiveComplete() then
+                currentObjectiveCompleted = true
                 local pointer = Workspace:FindFirstChild("ChimneyPointer")
                 if pointer and pointer:IsA("BasePart") then
                     if currentExitStartedAt == 0 then
@@ -7863,12 +7867,15 @@ SpawnTracked(function()
         end
 
         if currentChimney and currentEnteredRoom then
-            ClearCurrentChimney(true)
+            ClearCurrentChimney(currentObjectiveCompleted)
+            if not currentObjectiveCompleted then
+                SetRouteNotice("Retour sans validation : je passe à la cheminée suivante.")
+            end
             task.wait(0.4)
             continue
         end
 
-        if currentChimney and currentAttemptAt > 0 and now - currentAttemptAt > 18 then
+        if currentChimney and currentAttemptAt > 0 and now - currentAttemptAt > 35 then
             SetRouteNotice("Maison vide ou cheminée non reconnue : essai d'une autre cheminée.")
             ClearCurrentChimney(false)
             task.wait(0.4)
@@ -7951,6 +7958,7 @@ SpawnTracked(function()
             currentChimney = candidates[1]
             currentAttemptAt = now
             currentEnteredRoom = false
+            currentObjectiveCompleted = false
             currentExitStartedAt = 0
             BonbonRouteBusy = true
             SetRouteNotice("Cheminée trouvée : " .. currentChimney.Instance.Name)
