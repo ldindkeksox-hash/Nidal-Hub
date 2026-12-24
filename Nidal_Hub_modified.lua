@@ -895,7 +895,7 @@ do
         Hooked[item] = true
         local function Emit(reason)
             if not Watching or not item.Parent then return end
-            if IsImportantPath(item) or Relevant then
+            if IsImportantPath(item) then
                 local value = tostring(item.Text or "")
                 if value ~= "" or item:IsA("TextButton") then
                     Log(string.format(
@@ -937,16 +937,17 @@ do
         DumpPlayerValues(label)
         local character = LocalPlayer.Character
         local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
-        for _, container in ipairs({ character, backpack }) do
-            if container then
-                for _, object in ipairs(container:GetChildren()) do
-                    if object:IsA("Tool") or object:IsA("Accessory") then
-                        Log("CARRY ITEM | " .. object.ClassName .. " | " ..
-                            object.Name .. " | Parent=" .. FullName(container))
-                    end
+        local function LogContainer(container)
+            if not container then return end
+            for _, object in ipairs(container:GetChildren()) do
+                if object:IsA("Tool") or object:IsA("Accessory") then
+                    Log("CARRY ITEM | " .. object.ClassName .. " | " ..
+                        object.Name .. " | Parent=" .. FullName(container))
                 end
             end
         end
+        LogContainer(character)
+        LogContainer(backpack)
         local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if playerGui then
             local dialogue = playerGui:FindFirstChild("DialogueGui")
@@ -1018,14 +1019,15 @@ do
 
         local playerData = LocalPlayer:FindFirstChild("Data")
         local stats = LocalPlayer:FindFirstChild("leaderstats")
-        for _, root in ipairs({ playerData, stats }) do
-            if root then
-                for _, item in ipairs(root:GetDescendants()) do HookValue(item) end
-                AddConnection(root.DescendantAdded:Connect(function(item)
-                    if Watching then task.defer(function() if Watching then HookValue(item) end end) end
-                end))
-            end
+        local function WatchValueRoot(root)
+            if not root then return end
+            for _, item in ipairs(root:GetDescendants()) do HookValue(item) end
+            AddConnection(root.DescendantAdded:Connect(function(item)
+                if Watching then task.defer(function() if Watching then HookValue(item) end end) end
+            end))
         end
+        WatchValueRoot(playerData)
+        WatchValueRoot(stats)
 
         local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if playerGui then
