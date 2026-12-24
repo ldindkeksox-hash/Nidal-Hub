@@ -867,6 +867,16 @@ local function IsSantaDialogueOpen()
         or string.find(text, "santa", 1, true) ~= nil
 end
 
+local function IsInChristmasDeliveryRoomContext()
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root or root.Position.Y >= -1000 then return false end
+
+    local handoff = Workspace:FindFirstChild("ChristmasHandoff")
+    local giftSack = handoff and handoff:FindFirstChild("GiftSack")
+    return giftSack ~= nil or HasActiveSnowmanDeliveryObjective()
+end
+
 local function TryActivateChristmasButton(button)
     if not button or not button:IsA("GuiButton") then return false end
     if not button.Visible or not button.Active then return false end
@@ -905,6 +915,7 @@ SpawnTracked(function()
         local deliveryActive = IsNearChristmasHandoff()
             or HasActiveSnowmanDeliveryObjective()
             or IsSantaDialogueOpen()
+            or IsInChristmasDeliveryRoomContext()
         if not deliveryActive then
             lastOptionTitle = nil
             task.wait(0.3)
@@ -7862,13 +7873,16 @@ SpawnTracked(function()
                         task.wait(0.5)
                     end
                 else
-                    local _, residentRoot, residentDistance = FindNearbyRoomResident()
-                    if residentRoot and residentDistance > 7 then
+                    local resident, residentRoot, residentDistance = FindNearbyRoomResident()
+                    if resident and residentRoot and residentDistance > 7 then
                         if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
                             StartOwnedMove(residentRoot.CFrame * CFrame.new(0, 0, 4), 100)
                         end
                         task.wait(0.5)
-                    elseif now - lastRoomInteract >= 2 then
+                    elseif resident and residentRoot and now - lastRoomInteract >= 2 then
+                        lastRoomInteract = now
+                        TryModelInteraction(resident)
+                    elseif not resident and now - lastRoomInteract >= 2 then
                         lastRoomInteract = now
                         TapInteract()
                     end
