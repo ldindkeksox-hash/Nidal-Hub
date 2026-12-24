@@ -900,14 +900,115 @@ local function TryActivateChristmasButton(button)
     return clicked
 end
 
--- Dialogue automation is limited to the active delivery room.
--- V3 showed Workspace.ChristmasHandoff.GiftSack beside the player there.
+local function GetChristmasGuiText(root)
+    if not root then return "" end
+    local parts = {}
+    if root:IsA("TextLabel") or root:IsA("TextButton") or root:IsA("TextBox") then
+        local direct = tostring(root.Text or "")
+        if direct ~= "" then table.insert(parts, direct) end
+    end
+    for _, item in ipairs(root:GetDescendants()) do
+        if item:IsA("TextLabel") or item:IsA("TextButton") or item:IsA("TextBox") then
+            local okVisible, visible = pcall(function() return item.Visible end)
+            local value = tostring(item.Text or "")
+            if okVisible and visible and value ~= "" then
+                table.insert(parts, value)
+            end
+        end
+    end
+    return table.concat(parts, " ")
+end
+
+local function NormalizeChristmasChoice(value)
+    local text = string.lower(tostring(value or ""))
+    text = string.gsub(text, "’", "'")
+    text = string.gsub(text, "[%p%c]", " ")
+    text = string.gsub(text, "%s+", " ")
+    return " " .. text .. " "
+end
+
+local function IsNegativeChristmasChoice(value)
+    local text = NormalizeChristmasChoice(value)
+    local phrases = {
+        " no ", " non ", " refuse ", " refuses ", " decline ", " cancel ",
+        " later ", " not now ", " pas maintenant ", " je refuse ",
+        " i refuse ", " leave ", " go away "
+    }
+    for _, phrase in ipairs(phrases) do
+        if string.find(text, phrase, 1, true) then return true end
+    end
+    return false
+end
+
+local function IsPositiveChristmasChoice(value)
+    local text = NormalizeChristmasChoice(value)
+    local phrases = {
+        " yes ", " oui ", " accept ", " accepte ", " accepter ", " accepted ",
+        " j accepte ", " d accord ", " sure ", " of course ", " okay ", " ok ",
+        " continue ", " help ", " i agree ", " lets go ", " no problem ",
+        " i will help ", " take the quest ", " start "
+    }
+    for _, phrase in ipairs(phrases) do
+        if string.find(text, phrase, 1, true) then return true end
+    end
+    return false
+end
+
+local function FindAcceptChristmasOption(scroller)
+    if not scroller then return nil, "" end
+    local options = {}
+    for _, option in ipairs(scroller:GetChildren()) do
+        local button = option:IsA("GuiButton") and option or option:FindFirstChild("Button", true)
+        if button and button:IsA("GuiButton") and button.Visible and button.Active then
+            table.insert(options, {
+                Container = option,
+                Button = button,
+                Text = GetChristmasGuiText(option) .. " " .. GetChristmasGuiText(button),
+                Name = option.Name
+            })
+        end
+    end
+    table.sort(options, function(a, b) return a.Name < b.Name end)
+
+    for _, option in ipairs(options) do
+        if IsPositiveChristmasChoice(option.Text) then
+            return option.Button, option.Text
+        end
+    end
+
+    -- If labels are not explicit, prefer the first visible choice that is not
+    -- an obvious refusal. Never click a visible "No / Non / Refuse" option.
+    for _, option in ipairs(options) do
+        if not IsNegativeChristmasChoice(option.Text) then
+            return option.Button, option.Text
+        end
+    end
+    return nil, ""
+end
+
+local function GetChristmasDialogueSignature(window)
+    local parts = {}
+    for _, item in ipairs(window:GetDescendants()) do
+        if item:IsA("TextLabel") or item:IsA("TextButton") then
+            local okVisible, visible = pcall(function() return item.Visible end)
+            local value = tostring(item.Text or "")
+            if okVisible and visible and value ~= "" then
+                table.insert(parts, item.Name .. "=" .. value)
+            end
+        end
+    end
+    table.sort(parts)
+    return table.concat(parts, "|")
+end
+
+-- Dialogue automation: continue every page and prefer affirmative / accept choices.
+-- It only runs while Auto Bonbon is active in the Christmas event flow.
 SpawnTracked(function()
-    local lastClickAt = 0
-    local lastOptionTitle = nil
+    local lastActionAt = 0
+    local lastActionSignature = nil
     while RuntimeAlive() do
         if not _G.AutoBonbon then
-            lastOptionTitle = nil
+            lastActionSignature = nil
             task.wait(0.35)
             continue
         end
@@ -917,7 +1018,7 @@ SpawnTracked(function()
             or IsSantaDialogueOpen()
             or IsInChristmasDeliveryRoomContext()
         if not deliveryActive then
-            lastOptionTitle = nil
+            lastActionSignature = nil
             task.wait(0.3)
             continue
         end
@@ -926,31 +1027,30 @@ SpawnTracked(function()
         local dialogue = playerGui and playerGui:FindFirstChild("DialogueGui")
         local window = dialogue and dialogue:FindFirstChild("DialogueWindow")
         if not window or not window.Visible then
-            lastOptionTitle = nil
+            lastActionSignature = nil
             task.wait(0.2)
             continue
         end
 
-        local titleObject = window:FindFirstChild("Title")
-        local title = tostring(titleObject and titleObject.Text or "")
+        local signature = GetChristmasDialogueSignature(window)
         local pageButton = window:FindFirstChild("PageButton")
         local optionsList = window:FindFirstChild("OptionsList")
         local scroller = optionsList and optionsList:FindFirstChild("Scroller")
-        local option1 = scroller and scroller:FindFirstChild("Option1")
-        local optionButton = option1 and option1:FindFirstChild("Button")
+        local acceptButton, acceptText = FindAcceptChristmasOption(scroller)
 
-        if os.clock() - lastClickAt >= 0.9 then
+        if os.clock() - lastActionAt >= 0.65
+            and (lastActionSignature ~= signature or os.clock() - lastActionAt >= 2.5) then
             local clicked = false
-            if pageButton and pageButton.Visible and pageButton.Active then
+            if acceptButton then
+                clicked = TryActivateChristmasButton(acceptButton)
+            elseif pageButton and pageButton.Visible and pageButton.Active then
                 clicked = TryActivateChristmasButton(pageButton)
-            elseif optionButton and optionButton.Visible and optionButton.Active
-                and lastOptionTitle ~= title then
-                clicked = TryActivateChristmasButton(optionButton)
-                if clicked then lastOptionTitle = title end
             end
+
             if clicked then
-                lastClickAt = os.clock()
-                task.wait(0.85)
+                lastActionAt = os.clock()
+                lastActionSignature = signature
+                task.wait(0.7)
             else
                 task.wait(0.15)
             end
@@ -1083,6 +1183,14 @@ local function IsElfCandyTarget(model)
     return true
 end
 
+local function IsSnowmanCandyTarget(model)
+    if not model then return false end
+    local name = string.lower(tostring(model.Name or ""))
+    return string.find(name, "snowman", 1, true) ~= nil
+        or string.find(name, "snow man", 1, true) ~= nil
+        or string.find(name, "snow", 1, true) ~= nil
+end
+
 local function IsChristmasCandyTarget(model, snowmanObjectiveActive)
     if not model then return false end
     if IsElfCandyTarget(model) then return true end
@@ -1090,16 +1198,8 @@ local function IsChristmasCandyTarget(model, snowmanObjectiveActive)
     local name = string.lower(tostring(model.Name or ""))
     if string.find(name, "krampus", 1, true) then return true end
 
-    -- Do not attack every nearby NPC during the delivery objective.
-    -- Only models whose own name identifies a snow enemy qualify.
-    if snowmanObjectiveActive and (
-        string.find(name, "snowman", 1, true) or
-        string.find(name, "snow man", 1, true) or
-        string.find(name, "snow", 1, true)
-    ) then
-        return true
-    end
-    return false
+    -- Only attack snow-named NPCs for the house's snowman objective.
+    return snowmanObjectiveActive == true and IsSnowmanCandyTarget(model)
 end
 
 local function GetTargets()
@@ -1154,6 +1254,29 @@ local function GetTargets()
     if _G.AutoBonbon == true then
         collect(enemiesFolder, true, false, false, true)
         collect(worldEnemies, true, false, false, true)
+
+        if snowmanObjectiveActive then
+            local map = Workspace:FindFirstChild("Map")
+            local rooms = map and map:FindFirstChild("ChristmasChimneyRooms")
+            if rooms then
+                for _, model in ipairs(rooms:GetDescendants()) do
+                    if model:IsA("Model") and not seenTargets[model]
+                        and IsSnowmanCandyTarget(model) then
+                        seenTargets[model] = true
+                        local targetRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+                        local humanoid = model:FindFirstChildOfClass("Humanoid")
+                        if targetRoot and humanoid and humanoid.Health > 0
+                            and (targetRoot.Position - myPos).Magnitude < M1_RANGE then
+                            table.insert(targets, {
+                                Model = model,
+                                Root = targetRoot,
+                                Head = model:FindFirstChild("Head") or targetRoot
+                            })
+                        end
+                    end
+                end
+            end
+        end
     end
     if RaidAttackEnabled() then
         collect(Workspace:FindFirstChild("RaidEnemies"), true, false)
@@ -7440,24 +7563,43 @@ local function FindNearestBonbonTarget()
     local seen = {}
     local bestModel, bestRoot, bestDistance = nil, nil, math.huge
 
-    for _, container in ipairs(containers) do
-        if container then
-            for _, model in ipairs(container:GetChildren()) do
-                if model:IsA("Model") and model ~= character and not seen[model]
-                    and IsChristmasCandyTarget(model, snowmanObjectiveActive) then
-                    seen[model] = true
-                    local humanoid = model:FindFirstChildOfClass("Humanoid")
-                    local targetRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-                    if humanoid and humanoid.Health > 0 and targetRoot then
-                        local distance = (targetRoot.Position - myRoot.Position).Magnitude
-                        if distance < bestDistance then
-                            bestModel, bestRoot, bestDistance = model, targetRoot, distance
-                        end
-                    end
-                end
+    local function considerModel(model, requireSnowmanName)
+        if not model or not model:IsA("Model") or model == character or seen[model] then return end
+        local validTarget
+        if requireSnowmanName then
+            validTarget = snowmanObjectiveActive and IsSnowmanCandyTarget(model)
+        else
+            validTarget = IsChristmasCandyTarget(model, snowmanObjectiveActive)
+        end
+        if not validTarget then return end
+
+        seen[model] = true
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        local targetRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+        if humanoid and humanoid.Health > 0 and targetRoot then
+            local distance = (targetRoot.Position - myRoot.Position).Magnitude
+            if distance < bestDistance then
+                bestModel, bestRoot, bestDistance = model, targetRoot, distance
             end
         end
     end
+
+    for _, container in ipairs(containers) do
+        for _, model in ipairs(container:GetChildren()) do
+            considerModel(model, false)
+        end
+    end
+
+    if snowmanObjectiveActive then
+        local map = Workspace:FindFirstChild("Map")
+        local rooms = map and map:FindFirstChild("ChristmasChimneyRooms")
+        if rooms then
+            for _, model in ipairs(rooms:GetDescendants()) do
+                considerModel(model, true)
+            end
+        end
+    end
+
     return bestModel, bestRoot, bestDistance
 end
 
@@ -7473,7 +7615,7 @@ SpawnTracked(function()
             continue
         end
 
-        if BonbonRouteBusy then
+        if BonbonRouteBusy and not (_G.AutoBonbon == true and HasActiveSnowmanDeliveryObjective()) then
             task.wait(0.35)
             continue
         end
@@ -7486,7 +7628,8 @@ SpawnTracked(function()
         end
 
         local _, targetRoot, distance = FindNearestBonbonTarget()
-        if targetRoot and distance > M1_RANGE and distance <= 1200 then
+        local approachLimit = HasActiveSnowmanDeliveryObjective() and 2500 or 1200
+        if targetRoot and distance > M1_RANGE and distance <= approachLimit then
             if not activeTween or activeTween.PlaybackState ~= Enum.PlaybackState.Playing then
                 local destination = targetRoot.CFrame * CFrame.new(0, 0, 8)
                 topos(destination, math.min(GetTweenSpeed(), 220))
