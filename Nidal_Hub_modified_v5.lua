@@ -7588,14 +7588,13 @@ SpawnTracked(function()
         if not center or not size then return nil end
 
         local position = center.Position
+        -- Stop on the chimney roof. Do not calculate or target an interior drop point.
         local topPosition = position + Vector3.new(0, math.max(5, size.Y * 0.5 + 4), 0)
-        local dropPosition = position + Vector3.new(0, math.max(-4, -size.Y * 0.5 + 1), 0)
         return {
             Instance = instance,
             Key = FullPath(instance),
             Position = position,
             Top = CFrame.new(topPosition),
-            Drop = CFrame.new(dropPosition),
         }
     end
 
@@ -7966,11 +7965,8 @@ SpawnTracked(function()
             local reachedRoof = WaitForOwnedMove(12)
 
             if RuntimeAlive() and _G.AutoBonbon and currentChimney and reachedRoof then
-                StartOwnedMove(currentChimney.Drop, 110)
-                WaitForOwnedMove(8)
-                local character = LocalPlayer.Character
-                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-                if humanoid then humanoid:ChangeState(Enum.HumanoidStateType.Freefall) end
+                -- The character stays on top of the chimney; never force a drop inside it.
+                task.wait(0.6)
             end
         else
             BonbonRouteBusy = true
