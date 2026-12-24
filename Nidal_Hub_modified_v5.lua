@@ -1262,11 +1262,9 @@ local function IsChristmasCandyTarget(model, deliveryCombatObjective)
     if string.find(name, "krampus", 1, true) then return true end
 
     if deliveryCombatObjective == true then
-        local targetWords = GetChristmasObjectiveTargetWords()
-        -- Enemy-folder models are hostile already; if the objective has no
-        -- specific noun, accept those live enemy models instead of guessing.
-        if #targetWords == 0 then return true end
-        return IsChristmasObjectiveEnemy(model)
+        -- This predicate is used for Workspace.Enemies and _WorldOrigin.Enemies:
+        -- every live model in those folders is a hostile enemy, regardless of type.
+        return true
     end
     return false
 end
@@ -7632,10 +7630,10 @@ local function FindNearestBonbonTarget()
     local seen = {}
     local bestModel, bestRoot, bestDistance = nil, nil, math.huge
 
-    local function considerModel(model, requireSnowmanName)
+    local function considerModel(model, requireObjectiveMatch)
         if not model or not model:IsA("Model") or model == character or seen[model] then return end
         local validTarget
-        if requireSnowmanName then
+        if requireObjectiveMatch then
             validTarget = deliveryCombatObjective and IsChristmasObjectiveEnemy(model)
         else
             validTarget = IsChristmasCandyTarget(model, deliveryCombatObjective)
