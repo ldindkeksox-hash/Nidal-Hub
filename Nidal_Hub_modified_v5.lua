@@ -900,93 +900,35 @@ local function TryActivateChristmasButton(button)
     return clicked
 end
 
-local function GetChristmasGuiText(root)
-    if not root then return "" end
-    local parts = {}
-    if root:IsA("TextLabel") or root:IsA("TextButton") or root:IsA("TextBox") then
-        local direct = tostring(root.Text or "")
-        if direct ~= "" then table.insert(parts, direct) end
+local function FindFirstChristmasOption(scroller)
+    if not scroller then return nil end
+
+    -- The V3 diagnostic confirms that the actual response is Option1.Button.
+    -- Its label is rendered as separate character objects, so do not inspect text.
+    local option1 = scroller:FindFirstChild("Option1")
+    if option1 then
+        local button = option1:IsA("GuiButton") and option1 or option1:FindFirstChild("Button", true)
+        if button and button:IsA("GuiButton") and button.Visible then
+            return button
+        end
     end
-    for _, item in ipairs(root:GetDescendants()) do
-        if item:IsA("TextLabel") or item:IsA("TextButton") or item:IsA("TextBox") then
-            local okVisible, visible = pcall(function() return item.Visible end)
-            local value = tostring(item.Text or "")
-            if okVisible and visible and value ~= "" then
-                table.insert(parts, value)
+
+    -- Fallback for layouts with more than one numbered response.
+    local options = {}
+    for _, option in ipairs(scroller:GetChildren()) do
+        local index = tonumber(string.match(option.Name, "^Option(%d+)$"))
+        if index then
+            local button = option:IsA("GuiButton") and option or option:FindFirstChild("Button", true)
+            if button and button:IsA("GuiButton") and button.Visible then
+                table.insert(options, { Index = index, Button = button })
             end
         end
     end
-    return table.concat(parts, " ")
+    table.sort(options, function(a, b) return a.Index < b.Index end)
+    return options[1] and options[1].Button or nil
 end
 
-local function NormalizeChristmasChoice(value)
-    local text = string.lower(tostring(value or ""))
-    text = string.gsub(text, "’", "'")
-    text = string.gsub(text, "[%p%c]", " ")
-    text = string.gsub(text, "%s+", " ")
-    return " " .. text .. " "
-end
-
-local function IsNegativeChristmasChoice(value)
-    local text = NormalizeChristmasChoice(value)
-    local phrases = {
-        " no ", " non ", " refuse ", " refuses ", " decline ", " cancel ",
-        " later ", " not now ", " pas maintenant ", " je refuse ",
-        " i refuse ", " leave ", " go away "
-    }
-    for _, phrase in ipairs(phrases) do
-        if string.find(text, phrase, 1, true) then return true end
-    end
-    return false
-end
-
-local function IsPositiveChristmasChoice(value)
-    local text = NormalizeChristmasChoice(value)
-    local phrases = {
-        " yes ", " oui ", " accept ", " accepte ", " accepter ", " accepted ",
-        " j accepte ", " d accord ", " sure ", " of course ", " okay ", " ok ",
-        " continue ", " help ", " i agree ", " lets go ", " no problem ",
-        " i will help ", " take the quest ", " start "
-    }
-    for _, phrase in ipairs(phrases) do
-        if string.find(text, phrase, 1, true) then return true end
-    end
-    return false
-end
-
-local function FindAcceptChristmasOption(scroller)
-    if not scroller then return nil, "" end
-    local options = {}
-    for _, option in ipairs(scroller:GetChildren()) do
-        local button = option:IsA("GuiButton") and option or option:FindFirstChild("Button", true)
-        if button and button:IsA("GuiButton") and button.Visible and button.Active then
-            table.insert(options, {
-                Container = option,
-                Button = button,
-                Text = GetChristmasGuiText(option) .. " " .. GetChristmasGuiText(button),
-                Name = option.Name
-            })
-        end
-    end
-    table.sort(options, function(a, b) return a.Name < b.Name end)
-
-    for _, option in ipairs(options) do
-        if IsPositiveChristmasChoice(option.Text) then
-            return option.Button, option.Text
-        end
-    end
-
-    -- If labels are not explicit, prefer the first visible choice that is not
-    -- an obvious refusal. Never click a visible "No / Non / Refuse" option.
-    for _, option in ipairs(options) do
-        if not IsNegativeChristmasChoice(option.Text) then
-            return option.Button, option.Text
-        end
-    end
-    return nil, ""
-end
-
-local function GetChristmasDialogueSignature(window)
+local function GetChristmasDialogueSignature(window)local function GetChristmasDialogueSignature(window)
     local parts = {}
     for _, item in ipairs(window:GetDescendants()) do
         if item:IsA("TextLabel") or item:IsA("TextButton") then
@@ -1036,13 +978,13 @@ SpawnTracked(function()
         local pageButton = window:FindFirstChild("PageButton")
         local optionsList = window:FindFirstChild("OptionsList")
         local scroller = optionsList and optionsList:FindFirstChild("Scroller")
-        local acceptButton, acceptText = FindAcceptChristmasOption(scroller)
+        local responseButton = FindFirstChristmasOption(scroller)
 
         if os.clock() - lastActionAt >= 0.65
             and (lastActionSignature ~= signature or os.clock() - lastActionAt >= 2.5) then
             local clicked = false
-            if acceptButton then
-                clicked = TryActivateChristmasButton(acceptButton)
+            if responseButton and responseButton.Active then
+                clicked = TryActivateChristmasButton(responseButton)
             elseif pageButton and pageButton.Visible and pageButton.Active then
                 clicked = TryActivateChristmasButton(pageButton)
             end
@@ -7691,7 +7633,10 @@ SpawnTracked(function()
     local function IsObjectiveComplete()
         local text = GetChristmasObjectiveText()
         return string.find(text, "all done here", 1, true) ~= nil
+            or string.find(text, "head back up the chimney", 1, true) ~= nil
             or string.find(text, "remonte par la cheminee", 1, true) ~= nil
+            or string.find(text, "remonte par la cheminée", 1, true) ~= nil
+            or string.find(text, "tout est termin", 1, true) ~= nil
     end
 
     local function IsDialogueVisible()
@@ -7995,7 +7940,7 @@ SpawnTracked(function()
                         SetRouteNotice("Livraison validée : remontée par la cheminée...")
                         currentExitStartedAt = now
                         StartOwnedMove(CFrame.new(pointer.Position + Vector3.new(0, 60, 0)), 150)
-                    elseif now - currentExitStartedAt >= 8 and root.Position.Y < -1000 then
+                    elseif now - currentExitStartedAt >= 1.5 and root.Position.Y < -1000 then
                         currentExitStartedAt = now
                         StartOwnedMove(CFrame.new(pointer.Position + Vector3.new(0, 82, 0)), 130)
                     end
