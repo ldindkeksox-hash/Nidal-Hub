@@ -928,7 +928,7 @@ local function FindFirstChristmasOption(scroller)
     return options[1] and options[1].Button or nil
 end
 
-local function GetChristmasDialogueSignature(window)local function GetChristmasDialogueSignature(window)
+local function GetChristmasDialogueSignature(window)
     local parts = {}
     for _, item in ipairs(window:GetDescendants()) do
         if item:IsA("TextLabel") or item:IsA("TextButton") then
