@@ -8090,12 +8090,14 @@ SpawnTracked(function()
                 local pointer = Workspace:FindFirstChild("ChimneyPointer")
                 if pointer and pointer:IsA("BasePart") then
                     if currentExitStartedAt == 0 then
-                        SetRouteNotice("Livraison validée : remontée par la cheminée...")
+                        SetRouteNotice("Livraison validée : entre dans le feu de cheminée...")
                         currentExitStartedAt = now
-                        StartOwnedMove(CFrame.new(pointer.Position + Vector3.new(0, 60, 0)), 150)
+                        -- Aller directement dans l'ouverture indiquée, sans monter au-dessus.
+                        StartOwnedMove(CFrame.new(pointer.Position), 95)
                     elseif now - currentExitStartedAt >= 1.5 and root.Position.Y < -1000 then
+                        -- Réessayer le même point d'entrée au lieu d'ajouter une hauteur.
                         currentExitStartedAt = now
-                        StartOwnedMove(CFrame.new(pointer.Position + Vector3.new(0, 82, 0)), 130)
+                        StartOwnedMove(CFrame.new(pointer.Position), 85)
                     end
                 else
                     if now - lastRoomInteract >= 2 then
