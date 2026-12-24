@@ -7996,6 +7996,34 @@ SpawnTracked(function()
         return activeRouteTween ~= nil
     end
 
+    local function PerformMiniChimneyJump()
+        local character = LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health <= 0 then return false end
+
+        local originalUseJumpPower = humanoid.UseJumpPower
+        local originalJumpPower = humanoid.JumpPower
+        local originalJumpHeight = humanoid.JumpHeight
+
+        local ok = pcall(function()
+            humanoid.UseJumpPower = true
+            humanoid.JumpPower = 18
+            humanoid.Jump = true
+            task.wait(0.12)
+            humanoid.Jump = false
+            task.wait(0.18)
+        end)
+
+        pcall(function()
+            humanoid.Jump = false
+            humanoid.UseJumpPower = originalUseJumpPower
+            humanoid.JumpPower = originalJumpPower
+            humanoid.JumpHeight = originalJumpHeight
+        end)
+
+        return ok
+    end
+
     local function WaitForOwnedMove(maxSeconds)
         local tween = activeRouteTween
         local started = os.clock()
@@ -8246,8 +8274,10 @@ SpawnTracked(function()
             local reachedRoof = WaitForOwnedMove(12)
 
             if RuntimeAlive() and _G.AutoBonbon and currentChimney and reachedRoof then
-                -- The character stays on top of the chimney; never force a drop inside it.
-                task.wait(0.6)
+                -- A short jump helps the character enter through the chimney opening.
+                task.wait(0.15)
+                PerformMiniChimneyJump()
+                task.wait(0.45)
             end
         else
             BonbonRouteBusy = true
