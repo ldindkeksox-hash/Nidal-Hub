@@ -1014,8 +1014,9 @@ local function HasElfMarker(instance)
         for key, value in pairs(attributes) do
             local keyText = string.lower(tostring(key))
             local valueText = type(value) == "string" and string.lower(value) or ""
-            if keyText == "elf" or (string.find(keyText, "elf", 1, true) and
-                (value == true or value == 1 or valueText == "true")) then
+            if (keyText == "elf" or string.find(keyText, "elf", 1, true)) and
+                (value == true or value == 1 or valueText == "true" or
+                 valueText == "elf" or valueText == "christmaself") then
                 return true
             end
             if valueText == "elf" or valueText == "christmaself" then
@@ -7391,11 +7392,12 @@ local function FindNearestBonbonTarget()
     if not myRoot then return nil, nil, math.huge end
 
     local snowmanObjectiveActive = HasActiveSnowmanDeliveryObjective()
-    local containers = {
-        Workspace:FindFirstChild("Enemies"),
-        (Workspace:FindFirstChild("_WorldOrigin") and
-            Workspace._WorldOrigin:FindFirstChild("Enemies")) or nil
-    }
+    local containers = {}
+    local enemiesFolder = Workspace:FindFirstChild("Enemies")
+    if enemiesFolder then table.insert(containers, enemiesFolder) end
+    local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
+    local worldEnemies = worldOrigin and worldOrigin:FindFirstChild("Enemies")
+    if worldEnemies then table.insert(containers, worldEnemies) end
     local seen = {}
     local bestModel, bestRoot, bestDistance = nil, nil, math.huge
 
