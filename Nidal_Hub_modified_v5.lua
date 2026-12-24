@@ -7509,6 +7509,7 @@ SpawnTracked(function()
     local lastRoomInteract = 0
     local lastRouteNotice = 0
     local activeRouteTween = nil
+    local santaMoveTween = nil
 
     local function PlayerRoot()
         local character = LocalPlayer.Character
@@ -7757,6 +7758,17 @@ SpawnTracked(function()
         return activeRouteTween ~= nil
     end
 
+    local function WaitForOwnedMove(maxSeconds)
+        local tween = activeRouteTween
+        local started = os.clock()
+        while RuntimeAlive() and _G.AutoBonbon and tween
+            and tween.PlaybackState == Enum.PlaybackState.Playing
+            and os.clock() - started < (maxSeconds or 12) do
+            task.wait(0.1)
+        end
+        return tween ~= nil and tween.PlaybackState == Enum.PlaybackState.Completed
+    end
+
     local function ClearCurrentChimney(success)
         if currentChimney then
             visitedChimneys[currentChimney.Key] = true
@@ -7827,13 +7839,17 @@ SpawnTracked(function()
                 if ring and ringDistance > 7 then
                     local position = GetWorldPosition(ring)
                     if position then
-                        StartOwnedMove(CFrame.new(position + Vector3.new(0, 2, 0)), 120)
-                        task.wait(0.6)
+                        if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
+                            StartOwnedMove(CFrame.new(position + Vector3.new(0, 2, 0)), 120)
+                        end
+                        task.wait(0.5)
                     end
                 else
                     local _, residentRoot, residentDistance = FindNearbyRoomResident()
                     if residentRoot and residentDistance > 7 then
-                        StartOwnedMove(residentRoot.CFrame * CFrame.new(0, 0, 4), 100)
+                        if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
+                            StartOwnedMove(residentRoot.CFrame * CFrame.new(0, 0, 4), 100)
+                        end
                         task.wait(0.5)
                     elseif now - lastRoomInteract >= 2 then
                         lastRoomInteract = now
@@ -7901,10 +7917,14 @@ SpawnTracked(function()
                 local distance = (santaRoot.Position - root.Position).Magnitude
                 if distance > 10 then
                     BonbonRouteBusy = true
-                    StartOwnedMove(santaRoot.CFrame * CFrame.new(0, 0, 5), 180)
-                    task.wait(1.2)
+                    if not santaMoveTween or santaMoveTween.PlaybackState ~= Enum.PlaybackState.Playing then
+                        StartOwnedMove(santaRoot.CFrame * CFrame.new(0, 0, 5), 180)
+                        santaMoveTween = activeRouteTween
+                    end
+                    task.wait(0.35)
                 elseif now - santaLastInteraction >= 3 then
                     BonbonRouteBusy = true
+                    santaMoveTween = nil
                     santaLastInteraction = now
                     TryModelInteraction(santa)
                     task.wait(1.2)
@@ -7935,11 +7955,11 @@ SpawnTracked(function()
             BonbonRouteBusy = true
             SetRouteNotice("Cheminée trouvée : " .. currentChimney.Instance.Name)
             StartOwnedMove(currentChimney.Top, 180)
-            task.wait(1.1)
+            local reachedRoof = WaitForOwnedMove(12)
 
-            if RuntimeAlive() and _G.AutoBonbon and currentChimney then
+            if RuntimeAlive() and _G.AutoBonbon and currentChimney and reachedRoof then
                 StartOwnedMove(currentChimney.Drop, 110)
-                task.wait(1.2)
+                WaitForOwnedMove(8)
                 local character = LocalPlayer.Character
                 local humanoid = character and character:FindFirstChildOfClass("Humanoid")
                 if humanoid then humanoid:ChangeState(Enum.HumanoidStateType.Freefall) end
