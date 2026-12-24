@@ -7496,7 +7496,9 @@ end)
 -- Auto Bonbon V5: long-running chimney delivery state machine.
 -- It uses live map objects and UI state rather than guessed chimney coordinates.
 SpawnTracked(function()
-    local visitedChimneys = {}
+    local visitedHouses = {}
+    local lastChosenHouseKey = nil
+    local routeRandom = Random.new()
     local currentChimney = nil
     local currentAttemptAt = 0
     local currentEnteredRoom = false
@@ -7574,7 +7576,7 @@ SpawnTracked(function()
         return map and map:FindFirstChild("CandyCane") or nil
     end
 
-    local function GetChimneyData(instance)
+    local function GetChimneyData(instance, mapRoot)
         local center, size
         if instance:IsA("BasePart") then
             center, size = instance.CFrame, instance.Size
@@ -7588,11 +7590,23 @@ SpawnTracked(function()
         if not center or not size then return nil end
 
         local position = center.Position
+        -- Group the chimney under its containing house, not just the chimney part.
+        local houseRoot = instance
+        while houseRoot.Parent and houseRoot.Parent ~= mapRoot do
+            houseRoot = houseRoot.Parent
+        end
+        local houseKey = string.lower(houseRoot.Name) .. ":"
+            .. tostring(math.floor(position.X / 5 + 0.5)) .. ":"
+            .. tostring(math.floor(position.Y / 5 + 0.5)) .. ":"
+            .. tostring(math.floor(position.Z / 5 + 0.5))
+
         -- Stop on the chimney roof. Do not calculate or target an interior drop point.
         local topPosition = position + Vector3.new(0, math.max(5, size.Y * 0.5 + 4), 0)
         return {
             Instance = instance,
             Key = FullPath(instance),
+            HouseKey = houseKey,
+            HouseName = houseRoot.Name,
             Position = position,
             Top = CFrame.new(topPosition),
         }
@@ -7617,8 +7631,8 @@ SpawnTracked(function()
                 if isChimney then
                     local path = FullPath(item)
                     if string.find(path, "ChristmasChimneyRooms", 1, true) == nil then
-                        local data = GetChimneyData(item)
-                        if data and not visitedChimneys[data.Key] then
+                        local data = GetChimneyData(item, candyCane)
+                        if data then
                             local duplicate = false
                             for _, prior in ipairs(found) do
                                 if (prior.Position - data.Position).Magnitude < 3 then
@@ -7771,7 +7785,7 @@ SpawnTracked(function()
 
     local function ClearCurrentChimney(success)
         if currentChimney then
-            visitedChimneys[currentChimney.Key] = true
+            visitedHouses[currentChimney.HouseKey] = true
         end
         if success then
             completedThisBatch = completedThisBatch + 1
@@ -7800,7 +7814,7 @@ SpawnTracked(function()
             santaAskedThisBatch = false
             completedThisBatch = 0
             nextBatchAt = 0
-            table.clear(visitedChimneys)
+            table.clear(visitedHouses)
             task.wait(0.5)
             continue
         end
@@ -7896,7 +7910,7 @@ SpawnTracked(function()
             completedThisBatch = 0
             nextBatchAt = 0
             santaAskedThisBatch = false
-            table.clear(visitedChimneys)
+            table.clear(visitedHouses)
         end
 
         local candyCane = GetCandyCaneMap()
@@ -7949,18 +7963,58 @@ SpawnTracked(function()
         if not currentChimney then
             if #candidates == 0 then
                 BonbonRouteBusy = false
-                table.clear(visitedChimneys)
+                table.clear(visitedHouses)
                 task.wait(3)
                 continue
             end
 
-            currentChimney = candidates[1]
+            -- Randomly choose a nearby house that has not been visited in this rotation.
+            local randomCandidates = {}
+            for _, candidate in ipairs(candidates) do
+                if candidate.Distance <= 1800 and not visitedHouses[candidate.HouseKey] then
+                    table.insert(randomCandidates, candidate)
+                end
+            end
+
+            -- Once every nearby house has been tried, start a fresh rotation.
+            if #randomCandidates == 0 then
+                for _, candidate in ipairs(candidates) do
+                    if candidate.Distance <= 1800 then
+                        table.insert(randomCandidates, candidate)
+                    end
+                end
+                if #randomCandidates > 0 then
+                    table.clear(visitedHouses)
+                end
+            end
+
+            if #randomCandidates == 0 then
+                BonbonRouteBusy = false
+                task.wait(1)
+                continue
+            end
+
+            -- Avoid selecting the same house twice in a row at rotation boundaries.
+            if #randomCandidates > 1 then
+                local alternatives = {}
+                for _, candidate in ipairs(randomCandidates) do
+                    if candidate.HouseKey ~= lastChosenHouseKey then
+                        table.insert(alternatives, candidate)
+                    end
+                end
+                if #alternatives > 0 then
+                    randomCandidates = alternatives
+                end
+            end
+
+            currentChimney = randomCandidates[routeRandom:NextInteger(1, #randomCandidates)]
+            lastChosenHouseKey = currentChimney.HouseKey
             currentAttemptAt = now
             currentEnteredRoom = false
             currentObjectiveCompleted = false
             currentExitStartedAt = 0
             BonbonRouteBusy = true
-            SetRouteNotice("Cheminée trouvée : " .. currentChimney.Instance.Name)
+            SetRouteNotice("Maison choisie au hasard : " .. currentChimney.HouseName)
             StartOwnedMove(currentChimney.Top, 180)
             local reachedRoof = WaitForOwnedMove(12)
 
