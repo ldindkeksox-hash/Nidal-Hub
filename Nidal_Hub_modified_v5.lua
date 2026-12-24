@@ -7961,20 +7961,33 @@ SpawnTracked(function()
         local map = Workspace:FindFirstChild("Map")
         local rooms = map and map:FindFirstChild("ChristmasChimneyRooms")
         if not rooms then return nil, nil, math.huge end
+
         local best, bestRoot, bestDistance = nil, nil, math.huge
+        -- The room template can be positioned far from the player's spawn point.
+        -- Search the full delivery-room area instead of the old 140-stud cutoff.
+        local maximumDistance = 1800
         for _, item in ipairs(rooms:GetDescendants()) do
-            if item:IsA("Model") then
+            if item:IsA("Model") and item ~= LocalPlayer.Character then
                 local humanoid = item:FindFirstChildOfClass("Humanoid")
                 local targetRoot = item:FindFirstChild("HumanoidRootPart") or item.PrimaryPart
-                if humanoid and targetRoot and humanoid.Health > 0 then
+                local modelName = string.lower(tostring(item.Name or ""))
+                local knownEnemy = modelName == "elf"
+                    or modelName == "snowman"
+                    or modelName == "snowmen"
+                    or modelName == "krampus"
+
+                if humanoid and targetRoot and humanoid.Health > 0
+                    and not knownEnemy
+                    and math.abs(targetRoot.Position.Y - root.Position.Y) <= 40 then
                     local distance = (targetRoot.Position - root.Position).Magnitude
-                    if distance < bestDistance then
+                    if distance < bestDistance and distance <= maximumDistance then
                         best, bestRoot, bestDistance = item, targetRoot, distance
                     end
                 end
             end
         end
-        if best and bestDistance <= 140 then return best, bestRoot, bestDistance end
+
+        if best then return best, bestRoot, bestDistance end
         return nil, nil, math.huge
     end
 
@@ -8119,10 +8132,18 @@ SpawnTracked(function()
                     local resident, residentRoot, residentDistance = FindNearbyRoomResident()
                     if resident and residentRoot and residentDistance > 7 then
                         if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
-                            StartOwnedMove(residentRoot.CFrame * CFrame.new(0, 0, 4), 100)
+                            -- Stop a few studs in front of the NPC and face them.
+                            local offset = root.Position - residentRoot.Position
+                            local flatOffset = Vector3.new(offset.X, 0, offset.Z)
+                            if flatOffset.Magnitude < 0.1 then
+                                flatOffset = -residentRoot.CFrame.LookVector
+                            end
+                            local standPosition = residentRoot.Position + flatOffset.Unit * 5
+                            local faceNpc = CFrame.lookAt(standPosition, residentRoot.Position)
+                            StartOwnedMove(faceNpc, 100)
                         end
                         task.wait(0.5)
-                    elseif resident and residentRoot and now - lastRoomInteract >= 2 then
+                    elseif resident and residentRoot and now - lastRoomInteract >= 1.5 then
                         lastRoomInteract = now
                         TryModelInteraction(resident)
                     elseif not resident and now - lastRoomInteract >= 2 then
