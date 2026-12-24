@@ -996,6 +996,8 @@ local function IsSantaDialogueOpen()
         or string.find(text, "santa", 1, true) ~= nil
 end
 
+local ChristmasSantaDialogueSeen = false
+
 local function IsInChristmasDeliveryRoomContext()
     local character = LocalPlayer.Character
     local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -1006,13 +1008,45 @@ local function IsInChristmasDeliveryRoomContext()
     return giftSack ~= nil or HasActiveChristmasCombatObjective()
 end
 
-local function TryActivateChristmasButton(button)
+local function TryActivateChristmasButton(button, verifyDialogueChange)
     if not button or not button:IsA("GuiButton") then return false end
     if not button.Visible or not button.Active then return false end
 
+    local function captureDialogueState()
+        local window = button
+        while window and window.Name ~= "DialogueWindow" do
+            window = window.Parent
+        end
+        if not window then return nil end
+        local parts = {}
+        for _, item in ipairs(window:GetDescendants()) do
+            if item:IsA("TextLabel") or item:IsA("TextButton") then
+                local visible = true
+                pcall(function() visible = item.Visible end)
+                local value = tostring(item.Text or "")
+                if visible and value ~= "" then
+                    table.insert(parts, item.Name .. "=" .. value)
+                end
+            end
+        end
+        table.sort(parts)
+        return table.concat(parts, "|")
+    end
+
+    local beforeState = verifyDialogueChange and captureDialogueState() or nil
     if type(firesignal) == "function" then
-        local ok = pcall(function() firesignal(button.Activated) end)
-        if ok then return true end
+        local fired = pcall(function() firesignal(button.Activated) end)
+        if fired then
+            if not verifyDialogueChange then return true end
+            task.wait(0.3)
+            local afterState = captureDialogueState()
+            if not button.Parent or not button.Visible or not button.Active
+                or (beforeState ~= nil and afterState ~= nil and afterState ~= beforeState) then
+                return true
+            end
+            -- A successful firesignal call is not proof that the game accepted
+            -- the click. Fall through to a real input event if the UI did not move.
+        end
     end
 
     local ok, input = pcall(function()
@@ -1084,6 +1118,10 @@ SpawnTracked(function()
             continue
         end
 
+        if IsSantaDialogueOpen() then
+            ChristmasSantaDialogueSeen = true
+        end
+
         local deliveryActive = IsNearChristmasHandoff()
             or HasActiveChristmasCombatObjective()
             or IsSantaDialogueOpen()
@@ -1113,9 +1151,9 @@ SpawnTracked(function()
             and (lastActionSignature ~= signature or os.clock() - lastActionAt >= 2.5) then
             local clicked = false
             if responseButton and responseButton.Active then
-                clicked = TryActivateChristmasButton(responseButton)
+                clicked = TryActivateChristmasButton(responseButton, true)
             elseif pageButton and pageButton.Visible and pageButton.Active then
-                clicked = TryActivateChristmasButton(pageButton)
+                clicked = TryActivateChristmasButton(pageButton, true)
             end
 
             if clicked then
@@ -1357,6 +1395,47 @@ local function GetTargets()
     collect(Workspace:FindFirstChild("Characters"), _G.FastAttackPlayers and not autoBonbonOnly)
     return targets
 end
+local lastBonbonEquipAttempt = 0
+local lastBonbonWeaponNotice = 0
+local function EnsureAutoBonbonWeapon()
+    if not _G.AutoBonbon or not HasActiveChristmasCombatObjective() then return false end
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not character or not humanoid or humanoid.Health <= 0 then return false end
+    if character:FindFirstChildOfClass("Tool") or character:FindFirstChild("EquippedWeapon") then
+        return true
+    end
+    if os.clock() - lastBonbonEquipAttempt < 1.5 then return false end
+    lastBonbonEquipAttempt = os.clock()
+
+    local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    local preferred = {"Melee", "Sword", "Blox Fruit", "Gun"}
+    for _, wanted in ipairs(preferred) do
+        if backpack then
+            for _, tool in ipairs(backpack:GetChildren()) do
+                if tool:IsA("Tool") and tostring(tool.ToolTip) == wanted then
+                    local ok = pcall(function() humanoid:EquipTool(tool) end)
+                    if ok and tool.Parent == character then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+
+    if os.clock() - lastBonbonWeaponNotice >= 12 then
+        lastBonbonWeaponNotice = os.clock()
+        pcall(function()
+            WindUI:Notify({
+                Title = "Nidal Hub | Auto Bonbon",
+                Content = "Aucune arme de combat détectée dans le sac. Ajoute un style de combat, une épée, un fruit ou un fusil.",
+                Duration = 5
+            })
+        end)
+    end
+    return false
+end
+
 local function PerformAttack(useEncryptedChannel)
     local char = LocalPlayer.Character
     if not char then return end
@@ -1389,6 +1468,9 @@ SpawnTracked(function()
             continue
         end
         local startTime = tick()
+        if _G.AutoBonbon and HasActiveChristmasCombatObjective() then
+            pcall(EnsureAutoBonbonWeapon)
+        end
         pcall(PerformAttack, _G.FastAttackMode ~= "Mode 1")
         local elapsed = tick() - startTime
         task.wait(math.max(0.075 - elapsed, 0.001))
@@ -7517,14 +7599,20 @@ local function GetPlayerList()
     return playerList
 end
 
+local MovementCollisionSnapshot = setmetatable({}, { __mode = "k" })
+
 local function SetCollide()
     local character = LocalPlayer.Character
     if not character then return end
-    for _, v in ipairs(character:GetChildren()) do
-        if v:IsA("BasePart") then
-            v.CanCollide = false
-            v.CanTouch   = true
-            v.CanQuery   = true
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            local original = MovementCollisionSnapshot[part]
+            if original ~= nil then
+                part.CanCollide = original.CanCollide
+                part.CanTouch = original.CanTouch
+                part.CanQuery = original.CanQuery
+                MovementCollisionSnapshot[part] = nil
+            end
         end
     end
 end
@@ -7532,11 +7620,18 @@ end
 local function SetNoCollide()
     local character = LocalPlayer.Character
     if not character then return end
-    for _, v in ipairs(character:GetChildren()) do
-        if v:IsA("BasePart") then
-            v.CanCollide = false
-            v.CanTouch   = true
-            v.CanQuery   = true
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if MovementCollisionSnapshot[part] == nil then
+                MovementCollisionSnapshot[part] = {
+                    CanCollide = part.CanCollide,
+                    CanTouch = part.CanTouch,
+                    CanQuery = part.CanQuery
+                }
+            end
+            part.CanCollide = false
+            part.CanTouch = true
+            part.CanQuery = true
         end
     end
 end
@@ -7568,32 +7663,34 @@ local function topos(Pos, Speed)
 
     if ActiveTween then ActiveTween:Cancel() end
 
-    ActiveTween = game:GetService("TweenService"):Create(
+    local tween = game:GetService("TweenService"):Create(
         HRP,
-        TweenInfo.new(Distance / Speed, Enum.EasingStyle.Linear),
+        TweenInfo.new(math.max(Distance / Speed, 0.05), Enum.EasingStyle.Linear),
         {CFrame = Pos}
     )
+    ActiveTween = tween
 
     local isActive = true
-    SpawnTracked(function()
-        while RuntimeAlive() and isActive and ActiveTween and ActiveTween.PlaybackState == Enum.PlaybackState.Playing do
-            SetNoCollide()
-            task.wait(0.001)
-        end
-    end)
-
-    ActiveTween:Play()
-
-    ActiveTween.Completed:Connect(function()
+    SetNoCollide()
+    tween.Completed:Connect(function()
         isActive = false
-        if Humanoid then
+        if ActiveTween == tween and Humanoid and Humanoid.Parent then
             SetCollide()
             Humanoid:ChangeState(Enum.HumanoidStateType.Running)
         end
     end)
 
+    tween:Play()
+    SpawnTracked(function()
+        while RuntimeAlive() and isActive and tween.PlaybackState == Enum.PlaybackState.Playing do
+            SetNoCollide()
+            task.wait(0.01)
+        end
+    end)
+
     task.delay(0.05, function()
-        if Humanoid then
+        if ActiveTween == tween and tween.PlaybackState == Enum.PlaybackState.Playing
+            and Humanoid and Humanoid.Parent then
             Humanoid:ChangeState(Enum.HumanoidStateType.Running)
         end
     end)
@@ -7614,6 +7711,7 @@ local function StopTween()
 end
 
 -- Auto Bonbon movement: approach only a clearly identified candy target nearby.
+local BONBON_COMBAT_APPROACH_RANGE = 35
 local BonbonRouteBusy = false
 local function FindNearestBonbonTarget()
     local character = LocalPlayer.Character
@@ -7696,9 +7794,9 @@ SpawnTracked(function()
 
         local _, targetRoot, distance = FindNearestBonbonTarget()
         local approachLimit = HasActiveChristmasCombatObjective() and 2500 or 1200
-        if targetRoot and distance > M1_RANGE and distance <= approachLimit then
+        if targetRoot and distance > BONBON_COMBAT_APPROACH_RANGE and distance <= approachLimit then
             if not activeTween or activeTween.PlaybackState ~= Enum.PlaybackState.Playing then
-                local destination = targetRoot.CFrame * CFrame.new(0, 0, 8)
+                local destination = targetRoot.CFrame * CFrame.new(0, 0, 3)
                 topos(destination, math.min(GetTweenSpeed(), 220))
                 ownedTween = ActiveTween
             end
@@ -7727,6 +7825,8 @@ SpawnTracked(function()
     local currentExitStartedAt = 0
     local santaAskedThisBatch = false
     local santaLastInteraction = 0
+    local santaDialogueSeen = false
+    local santaInteractionAttempted = false
     local compassLastPressed = 0
     local completedThisBatch = 0
     local nextBatchAt = 0
@@ -7900,7 +8000,15 @@ SpawnTracked(function()
 
     local function FindModelRoot(model)
         if not model then return nil end
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        if humanoid and humanoid.RootPart and humanoid.RootPart:IsA("BasePart") then
+            return humanoid.RootPart
+        end
         return model:FindFirstChild("HumanoidRootPart")
+            or model:FindFirstChild("RootPart")
+            or model:FindFirstChild("Torso")
+            or model:FindFirstChild("UpperTorso")
+            or model:FindFirstChild("LowerTorso")
             or model.PrimaryPart
             or model:FindFirstChildWhichIsA("BasePart", true)
     end
@@ -7908,30 +8016,68 @@ SpawnTracked(function()
     local function TryModelInteraction(model)
         if not model then return false end
         local attempted = false
+        local playerRoot = PlayerRoot()
+        local bestPrompt, bestPromptDistance, bestPromptPriority = nil, math.huge, math.huge
+        local bestClick, bestClickDistance = nil, math.huge
 
-        -- Trigger every available interaction on this resident. Some houses
-        -- expose more than one prompt or use a ClickDetector instead.
         for _, item in ipairs(model:GetDescendants()) do
             if item:IsA("ProximityPrompt") and item.Enabled then
-                attempted = true
-                if type(fireproximityprompt) == "function" then
-                    pcall(function()
-                        fireproximityprompt(item, math.max(0, item.HoldDuration))
-                    end)
+                local position = GetWorldPosition(item.Parent)
+                local distance = position and playerRoot
+                    and (position - playerRoot.Position).Magnitude or math.huge
+                local action = string.lower(tostring(item.ActionText or "") .. " " .. tostring(item.ObjectText or ""))
+                local priority = (string.find(action, "talk", 1, true)
+                    or string.find(action, "parler", 1, true)
+                    or string.find(action, "interact", 1, true)
+                    or string.find(action, "deliver", 1, true)
+                    or string.find(action, "gift", 1, true)) and 0 or 1
+                if priority < bestPromptPriority
+                    or (priority == bestPromptPriority and distance < bestPromptDistance) then
+                    bestPrompt = item
+                    bestPromptDistance = distance
+                    bestPromptPriority = priority
                 end
             elseif item:IsA("ClickDetector") then
-                attempted = true
-                if type(fireclickdetector) == "function" then
-                    pcall(function() fireclickdetector(item) end)
+                local position = GetWorldPosition(item.Parent)
+                local distance = position and playerRoot
+                    and (position - playerRoot.Position).Magnitude or math.huge
+                if distance < bestClickDistance then
+                    bestClick = item
+                    bestClickDistance = distance
                 end
             end
         end
 
-        -- Keep the normal key interaction as a fallback even if an executor
-        -- reports that firing a prompt succeeded without opening the dialogue.
-        TapInteract()
-        task.wait(0.12)
-        TapInteract()
+        if bestPrompt then
+            attempted = true
+            if type(fireproximityprompt) == "function" then
+                pcall(function()
+                    fireproximityprompt(bestPrompt, math.max(0, bestPrompt.HoldDuration))
+                end)
+            end
+            task.wait(0.18)
+            if not IsDialogueVisible() then
+                pcall(function()
+                    bestPrompt:InputHoldBegin()
+                    task.wait(math.max(0.1, tonumber(bestPrompt.HoldDuration) or 0) + 0.08)
+                    bestPrompt:InputHoldEnd()
+                end)
+            end
+        end
+
+        if not IsDialogueVisible() and bestClick then
+            attempted = true
+            if type(fireclickdetector) == "function" then
+                pcall(function() fireclickdetector(bestClick) end)
+            end
+            task.wait(0.15)
+        end
+
+        if not IsDialogueVisible() then
+            TapInteract()
+            task.wait(0.12)
+            TapInteract()
+        end
         return attempted
     end
 
@@ -7986,9 +8132,44 @@ SpawnTracked(function()
         if npcFolder then table.insert(containers, npcFolder) end
         if #containers == 0 then return nil, nil, math.huge end
 
-        local best, bestRoot, bestDistance = nil, nil, math.huge
+        local best, bestRoot, bestDistance, bestInteractionPosition, bestActivationDistance = nil, nil, math.huge, nil, 10
         local maximumDistance = 1800
         local seen = {}
+
+        local function GetInteractionAnchor(model)
+            local bestPosition, bestRange, bestPriority, bestDistanceToPlayer = nil, 10, math.huge, math.huge
+            local foundInteraction = false
+            for _, descendant in ipairs(model:GetDescendants()) do
+                if descendant:IsA("ProximityPrompt") and descendant.Enabled then
+                    foundInteraction = true
+                    local position = GetWorldPosition(descendant.Parent)
+                    local distance = position and (position - root.Position).Magnitude or math.huge
+                    local action = string.lower(tostring(descendant.ActionText or "") .. " " .. tostring(descendant.ObjectText or ""))
+                    local priority = (string.find(action, "talk", 1, true)
+                        or string.find(action, "parler", 1, true)
+                        or string.find(action, "interact", 1, true)
+                        or string.find(action, "deliver", 1, true)
+                        or string.find(action, "gift", 1, true)) and 0 or 1
+                    if priority < bestPriority or (priority == bestPriority and distance < bestDistanceToPlayer) then
+                        bestPosition = position
+                        bestRange = math.max(2, tonumber(descendant.MaxActivationDistance) or 10)
+                        bestPriority = priority
+                        bestDistanceToPlayer = distance
+                    end
+                elseif descendant:IsA("ClickDetector") then
+                    foundInteraction = true
+                    local position = GetWorldPosition(descendant.Parent)
+                    local distance = position and (position - root.Position).Magnitude or math.huge
+                    if bestPriority > 2 or (bestPriority == 2 and distance < bestDistanceToPlayer) then
+                        bestPosition = position
+                        bestRange = math.max(2, tonumber(descendant.MaxActivationDistance) or 32)
+                        bestPriority = 2
+                        bestDistanceToPlayer = distance
+                    end
+                end
+            end
+            return bestPosition, bestRange, foundInteraction
+        end
 
         for _, container in ipairs(containers) do
             for _, item in ipairs(container:GetDescendants()) do
@@ -7997,26 +8178,40 @@ SpawnTracked(function()
                     local humanoid = item:FindFirstChildOfClass("Humanoid")
                     local targetRoot = FindModelRoot(item)
                     local modelName = string.lower(tostring(item.Name or ""))
+                    local displayName = humanoid and string.lower(tostring(humanoid.DisplayName or "")) or ""
                     local knownEnemy = modelName == "elf"
                         or modelName == "snowman"
                         or modelName == "snowmen"
                         or modelName == "krampus"
                         or string.find(modelName, "enemy", 1, true) ~= nil
+                        or string.find(modelName, "ennemi", 1, true) ~= nil
+                        or string.find(displayName, "krampus", 1, true) ~= nil
+                        or HasElfMarker(item)
+                    local interactionPosition, activationDistance, hasInteraction = GetInteractionAnchor(item)
+                    local candidatePosition = interactionPosition or (targetRoot and targetRoot.Position)
+                    local alive = humanoid == nil or humanoid.Health > 0
 
-                    if humanoid and targetRoot and humanoid.Health > 0
+                    if targetRoot and candidatePosition and alive
+                        and (humanoid ~= nil or hasInteraction)
                         and not knownEnemy
-                        and math.abs(targetRoot.Position.Y - root.Position.Y) <= 55 then
-                        local distance = (targetRoot.Position - root.Position).Magnitude
+                        and math.abs(candidatePosition.Y - root.Position.Y) <= 55 then
+                        local distance = (candidatePosition - root.Position).Magnitude
                         if distance < bestDistance and distance <= maximumDistance then
-                            best, bestRoot, bestDistance = item, targetRoot, distance
+                            best = item
+                            bestRoot = targetRoot
+                            bestDistance = distance
+                            bestInteractionPosition = candidatePosition
+                            bestActivationDistance = activationDistance or 10
                         end
                     end
                 end
             end
         end
 
-        if best then return best, bestRoot, bestDistance end
-        return nil, nil, math.huge
+        if best then
+            return best, bestRoot, bestDistance, bestInteractionPosition, bestActivationDistance
+        end
+        return nil, nil, math.huge, nil, 10
     end
 
     local function SetRouteNotice(message)
@@ -8105,6 +8300,10 @@ SpawnTracked(function()
             activeRouteTween = nil
             BonbonRouteBusy = false
             santaAskedThisBatch = false
+            santaDialogueSeen = false
+            santaInteractionAttempted = false
+            santaLastInteraction = 0
+            ChristmasSantaDialogueSeen = false
             completedThisBatch = 0
             nextBatchAt = 0
             table.clear(visitedHouses)
@@ -8149,21 +8348,23 @@ SpawnTracked(function()
             elseif not IsDialogueVisible() and not HasActiveChristmasCombatObjective() then
                 -- The resident is the primary target. A talk-ring marker is only
                 -- a fallback because it may not be positioned beside the NPC.
-                local resident, residentRoot, residentDistance = FindNearbyRoomResident()
-                if resident and residentRoot and residentDistance > 7 then
-                    if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
-                        -- Approach directly in front of the NPC and face them.
-                        local offset = root.Position - residentRoot.Position
-                        local flatOffset = Vector3.new(offset.X, 0, offset.Z)
-                        if flatOffset.Magnitude < 0.1 then
-                            flatOffset = -residentRoot.CFrame.LookVector
+                local resident, residentRoot, residentDistance, interactionPosition, activationDistance = FindNearbyRoomResident()
+                if resident and residentRoot then
+                    local targetPosition = interactionPosition or residentRoot.Position
+                    local stopDistance = math.max(1.8, math.min(5, (activationDistance or 10) * 0.45))
+                    if residentDistance > stopDistance + 0.75 then
+                        if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
+                            local offset = root.Position - targetPosition
+                            local flatOffset = Vector3.new(offset.X, 0, offset.Z)
+                            if flatOffset.Magnitude < 0.1 then
+                                flatOffset = -residentRoot.CFrame.LookVector
+                            end
+                            local standPosition = targetPosition + flatOffset.Unit * stopDistance
+                            local faceNpc = CFrame.lookAt(standPosition, targetPosition)
+                            StartOwnedMove(faceNpc, 130)
                         end
-                        local standPosition = residentRoot.Position + flatOffset.Unit * 5
-                        local faceNpc = CFrame.lookAt(standPosition, residentRoot.Position)
-                        StartOwnedMove(faceNpc, 130)
-                    end
-                    task.wait(0.5)
-                elseif resident and residentRoot then
+                        task.wait(0.5)
+                    else
                     -- Stop any residual approach tween before interacting.
                     if activeRouteTween and ActiveTween == activeRouteTween
                         and ActiveTween.PlaybackState == Enum.PlaybackState.Playing then
@@ -8173,6 +8374,7 @@ SpawnTracked(function()
                     if now - lastRoomInteract >= 0.65 then
                         lastRoomInteract = now
                         TryModelInteraction(resident)
+                    end
                     end
                 else
                     local ring, ringDistance = FindNearbyTalkRing()
@@ -8202,8 +8404,9 @@ SpawnTracked(function()
             continue
         end
 
-        if currentChimney and currentAttemptAt > 0 and now - currentAttemptAt > 35 then
-            SetRouteNotice("Maison vide ou cheminée non reconnue : essai d'une autre cheminée.")
+        local attemptLimit = HasActiveChristmasCombatObjective() and 180 or 90
+        if currentChimney and currentAttemptAt > 0 and now - currentAttemptAt > attemptLimit then
+            SetRouteNotice("Maison bloquée trop longtemps : essai d'une autre cheminée.")
             ClearCurrentChimney(false)
             task.wait(0.4)
             continue
@@ -8213,6 +8416,10 @@ SpawnTracked(function()
             if nextBatchAt == 0 then
                 nextBatchAt = now + 1800
                 santaAskedThisBatch = false
+                santaDialogueSeen = false
+                santaInteractionAttempted = false
+                santaLastInteraction = 0
+                ChristmasSantaDialogueSeen = false
                 BonbonRouteBusy = false
                 SetRouteNotice("Les 8 cadeaux sont livrés. En attendant le prochain lot, le farm Elf continue.")
             end
@@ -8224,6 +8431,10 @@ SpawnTracked(function()
             completedThisBatch = 0
             nextBatchAt = 0
             santaAskedThisBatch = false
+            santaDialogueSeen = false
+            santaInteractionAttempted = false
+            santaLastInteraction = 0
+            ChristmasSantaDialogueSeen = false
             table.clear(visitedHouses)
         end
 
@@ -8245,6 +8456,28 @@ SpawnTracked(function()
         end
 
         if not santaAskedThisBatch then
+            if IsSantaDialogueOpen() or ChristmasSantaDialogueSeen then
+                santaDialogueSeen = true
+            end
+            if santaInteractionAttempted and IsDialogueVisible() then
+                santaDialogueSeen = true
+            end
+
+            if santaDialogueSeen then
+                if not IsDialogueVisible() then
+                    santaAskedThisBatch = true
+                    santaDialogueSeen = false
+                    santaInteractionAttempted = false
+                    santaLastInteraction = 0
+                    ChristmasSantaDialogueSeen = false
+                    SetRouteNotice("Dialogue de Santa terminé : début des livraisons.")
+                else
+                    BonbonRouteBusy = true
+                    task.wait(0.25)
+                end
+                continue
+            end
+
             local santa = FindSanta()
             local santaRoot = FindModelRoot(santa)
             if santa and santaRoot then
@@ -8260,16 +8493,27 @@ SpawnTracked(function()
                     BonbonRouteBusy = true
                     santaMoveTween = nil
                     santaLastInteraction = now
+                    santaInteractionAttempted = true
                     TryModelInteraction(santa)
-                    task.wait(1.2)
+                    task.wait(0.4)
                 else
                     task.wait(0.3)
                 end
-                if now - santaLastInteraction > 1.5 and santaLastInteraction > 0 then
+
+                if santaInteractionAttempted and IsDialogueVisible() then
+                    santaDialogueSeen = true
+                end
+                if HasVisibleObjective() and GetChristmasObjectiveText() ~= "" then
                     santaAskedThisBatch = true
+                    santaDialogueSeen = false
+                    santaInteractionAttempted = false
+                    santaLastInteraction = 0
+                    ChristmasSantaDialogueSeen = false
                 end
             else
-                santaAskedThisBatch = true
+                -- Santa may stream in after the player reaches the North Pole.
+                BonbonRouteBusy = false
+                task.wait(1.5)
             end
             continue
         end
