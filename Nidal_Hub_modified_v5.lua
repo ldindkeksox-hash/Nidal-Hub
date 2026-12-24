@@ -7775,8 +7775,15 @@ SpawnTracked(function()
         local root = PlayerRoot()
         if not root then return false end
         if IsNearChristmasHandoff() then return true end
-        -- Delivered-house instances are below the normal island map.
-        -- Require Christmas UI evidence too, so underwater gameplay is ignored.
+
+        -- Once a chimney has been selected, the delivery room is identified
+        -- by the player's arrival in its underground area. Do not wait for
+        -- the dialogue/objective UI: reaching the resident is what opens it.
+        if currentChimney and currentAttemptAt > 0 and root.Position.Y < -1000 then
+            return true
+        end
+
+        -- Fallback for a delivery room entered without an active route.
         return root.Position.Y < -1000 and
             (HasVisibleObjective() or IsDialogueVisible())
     end
@@ -8119,34 +8126,35 @@ SpawnTracked(function()
                     end
                 end
             elseif not IsDialogueVisible() and not HasActiveChristmasCombatObjective() then
-                local ring, ringDistance = FindNearbyTalkRing()
-                if ring and ringDistance > 7 then
-                    local position = GetWorldPosition(ring)
-                    if position then
-                        if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
+                -- The resident is the primary target. A talk-ring marker is only
+                -- a fallback because it may not be positioned beside the NPC.
+                local resident, residentRoot, residentDistance = FindNearbyRoomResident()
+                if resident and residentRoot and residentDistance > 7 then
+                    if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
+                        -- Approach directly in front of the NPC and face them.
+                        local offset = root.Position - residentRoot.Position
+                        local flatOffset = Vector3.new(offset.X, 0, offset.Z)
+                        if flatOffset.Magnitude < 0.1 then
+                            flatOffset = -residentRoot.CFrame.LookVector
+                        end
+                        local standPosition = residentRoot.Position + flatOffset.Unit * 5
+                        local faceNpc = CFrame.lookAt(standPosition, residentRoot.Position)
+                        StartOwnedMove(faceNpc, 130)
+                    end
+                    task.wait(0.5)
+                elseif resident and residentRoot and now - lastRoomInteract >= 1 then
+                    lastRoomInteract = now
+                    TryModelInteraction(resident)
+                    TapInteract()
+                else
+                    local ring, ringDistance = FindNearbyTalkRing()
+                    if ring and ringDistance > 7 then
+                        local position = GetWorldPosition(ring)
+                        if position and (not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing) then
                             StartOwnedMove(CFrame.new(position + Vector3.new(0, 2, 0)), 120)
                         end
                         task.wait(0.5)
-                    end
-                else
-                    local resident, residentRoot, residentDistance = FindNearbyRoomResident()
-                    if resident and residentRoot and residentDistance > 7 then
-                        if not activeRouteTween or activeRouteTween.PlaybackState ~= Enum.PlaybackState.Playing then
-                            -- Stop a few studs in front of the NPC and face them.
-                            local offset = root.Position - residentRoot.Position
-                            local flatOffset = Vector3.new(offset.X, 0, offset.Z)
-                            if flatOffset.Magnitude < 0.1 then
-                                flatOffset = -residentRoot.CFrame.LookVector
-                            end
-                            local standPosition = residentRoot.Position + flatOffset.Unit * 5
-                            local faceNpc = CFrame.lookAt(standPosition, residentRoot.Position)
-                            StartOwnedMove(faceNpc, 100)
-                        end
-                        task.wait(0.5)
-                    elseif resident and residentRoot and now - lastRoomInteract >= 1.5 then
-                        lastRoomInteract = now
-                        TryModelInteraction(resident)
-                    elseif not resident and now - lastRoomInteract >= 2 then
+                    elseif now - lastRoomInteract >= 1.5 then
                         lastRoomInteract = now
                         TapInteract()
                     end
