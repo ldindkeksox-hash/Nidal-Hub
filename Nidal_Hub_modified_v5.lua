@@ -8000,15 +8000,16 @@ SpawnTracked(function()
 
     local function FindModelRoot(model)
         if not model then return nil end
-        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        -- Character rigs can be nested below decorative/variant model wrappers.
+        local humanoid = model:FindFirstChildWhichIsA("Humanoid", true)
         if humanoid and humanoid.RootPart and humanoid.RootPart:IsA("BasePart") then
             return humanoid.RootPart
         end
-        return model:FindFirstChild("HumanoidRootPart")
-            or model:FindFirstChild("RootPart")
-            or model:FindFirstChild("Torso")
-            or model:FindFirstChild("UpperTorso")
-            or model:FindFirstChild("LowerTorso")
+        return model:FindFirstChild("HumanoidRootPart", true)
+            or model:FindFirstChild("RootPart", true)
+            or model:FindFirstChild("Torso", true)
+            or model:FindFirstChild("UpperTorso", true)
+            or model:FindFirstChild("LowerTorso", true)
             or model.PrimaryPart
             or model:FindFirstChildWhichIsA("BasePart", true)
     end
@@ -8175,25 +8176,22 @@ SpawnTracked(function()
             for _, item in ipairs(container:GetDescendants()) do
                 if item:IsA("Model") and item ~= LocalPlayer.Character and not seen[item] then
                     seen[item] = true
-                    local humanoid = item:FindFirstChildOfClass("Humanoid")
+                    local humanoid = item:FindFirstChildWhichIsA("Humanoid", true)
                     local targetRoot = FindModelRoot(item)
-                    local modelName = string.lower(tostring(item.Name or ""))
                     local displayName = humanoid and string.lower(tostring(humanoid.DisplayName or "")) or ""
-                    local knownEnemy = modelName == "elf"
-                        or modelName == "snowman"
-                        or modelName == "snowmen"
-                        or modelName == "krampus"
-                        or string.find(modelName, "enemy", 1, true) ~= nil
-                        or string.find(modelName, "ennemi", 1, true) ~= nil
-                        or string.find(displayName, "krampus", 1, true) ~= nil
-                        or HasElfMarker(item)
+                    -- Do not blacklist residents by appearance/name: the house Elf,
+                    -- Snowman and other themed characters are legitimate recipients.
+                    -- During a live combat task, only exclude a model matching that
+                    -- task's actual target name.
+                    local activeObjectiveEnemy = HasActiveChristmasCombatObjective()
+                        and IsChristmasObjectiveEnemy(item)
                     local interactionPosition, activationDistance, hasInteraction = GetInteractionAnchor(item)
                     local candidatePosition = interactionPosition or (targetRoot and targetRoot.Position)
                     local alive = humanoid == nil or humanoid.Health > 0
 
                     if targetRoot and candidatePosition and alive
                         and (humanoid ~= nil or hasInteraction)
-                        and not knownEnemy
+                        and not activeObjectiveEnemy
                         and math.abs(candidatePosition.Y - root.Position.Y) <= 55 then
                         local distance = (candidatePosition - root.Position).Magnitude
                         if distance < bestDistance and distance <= maximumDistance then
