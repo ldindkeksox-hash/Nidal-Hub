@@ -7816,6 +7816,14 @@ end)
 -- It uses live map objects and UI state rather than guessed chimney coordinates.
 SpawnTracked(function()
     local visitedHouses = {}
+    -- Track each resident instance for the current chimney room so the route
+    -- can move on after a dialogue has completed instead of selecting the same
+    -- closest NPC on every loop.
+    local visitedResidents = setmetatable({}, { __mode = "k" })
+    local residentRetryAfter = setmetatable({}, { __mode = "k" })
+    local activeResident = nil
+    local activeResidentDialogueSeen = false
+    local activeResidentAttemptAt = 0
     local lastChosenHouseKey = nil
     local routeRandom = Random.new()
     local currentChimney = nil
@@ -7838,6 +7846,48 @@ SpawnTracked(function()
     local function PlayerRoot()
         local character = LocalPlayer.Character
         return character and character:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function ResetResidentTracking()
+        table.clear(visitedResidents)
+        table.clear(residentRetryAfter)
+        activeResident = nil
+        activeResidentDialogueSeen = false
+        activeResidentAttemptAt = 0
+    end
+
+    local function FindHumanoidOwnedByModel(model)
+        if not model then return nil end
+
+        local directHumanoid = model:FindFirstChildOfClass("Humanoid")
+        if directHumanoid then return directHumanoid end
+
+        -- A room/container Model must not inherit the Humanoid of one of its
+        -- child NPC Models. Only accept a nested Humanoid if its nearest Model
+        -- ancestor is this exact candidate.
+        for _, descendant in ipairs(model:GetDescendants()) do
+            if descendant:IsA("Humanoid") then
+                local owner = descendant.Parent
+                while owner and owner ~= model and not owner:IsA("Model") do
+                    owner = owner.Parent
+                end
+                if owner == model then
+                    return descendant
+                end
+            end
+        end
+        return nil
+    end
+
+    local function HasNestedCharacterModel(model)
+        if not model then return false end
+        for _, descendant in ipairs(model:GetDescendants()) do
+            if descendant:IsA("Model")
+                and descendant:FindFirstChildWhichIsA("Humanoid", true) then
+                return true
+            end
+        end
+        return false
     end
 
     local function FullPath(instance)
@@ -8176,21 +8226,27 @@ SpawnTracked(function()
             for _, item in ipairs(container:GetDescendants()) do
                 if item:IsA("Model") and item ~= LocalPlayer.Character and not seen[item] then
                     seen[item] = true
-                    local humanoid = item:FindFirstChildWhichIsA("Humanoid", true)
-                    local targetRoot = FindModelRoot(item)
-                    local displayName = humanoid and string.lower(tostring(humanoid.DisplayName or "")) or ""
-                    -- Do not blacklist residents by appearance/name: the house Elf,
-                    -- Snowman and other themed characters are legitimate recipients.
-                    -- During a live combat task, only exclude a model matching that
-                    -- task's actual target name.
+                    -- Select the Model that actually owns the rig. The outer
+                    -- ChimneyRoom Model contains several NPCs, so recursively
+                    -- taking its first Humanoid locks the route onto one NPC.
+                    local humanoid = FindHumanoidOwnedByModel(item)
+                    local hasNestedCharacter = HasNestedCharacterModel(item)
+                    local targetRoot = humanoid and humanoid.RootPart
+                    if not targetRoot then
+                        targetRoot = FindModelRoot(item)
+                    end
                     local activeObjectiveEnemy = HasActiveChristmasCombatObjective()
                         and IsChristmasObjectiveEnemy(item)
                     local interactionPosition, activationDistance, hasInteraction = GetInteractionAnchor(item)
                     local candidatePosition = interactionPosition or (targetRoot and targetRoot.Position)
                     local alive = humanoid == nil or humanoid.Health > 0
+                    local retryAt = residentRetryAfter[item] or 0
+                    local residentAvailable = not visitedResidents[item] and retryAt <= os.clock()
 
                     if targetRoot and candidatePosition and alive
                         and (humanoid ~= nil or hasInteraction)
+                        and not hasNestedCharacter
+                        and residentAvailable
                         and not activeObjectiveEnemy
                         and math.abs(candidatePosition.Y - root.Position.Y) <= 55 then
                         local distance = (candidatePosition - root.Position).Magnitude
@@ -8283,6 +8339,7 @@ SpawnTracked(function()
         currentObjectiveCompleted = false
         currentExitStartedAt = 0
         activeRouteTween = nil
+        ResetResidentTracking()
         BonbonRouteBusy = false
     end
 
@@ -8305,6 +8362,7 @@ SpawnTracked(function()
             completedThisBatch = 0
             nextBatchAt = 0
             table.clear(visitedHouses)
+            ResetResidentTracking()
             task.wait(0.5)
             continue
         end
@@ -8322,6 +8380,28 @@ SpawnTracked(function()
         if insideRoom then
             BonbonRouteBusy = true
             if currentChimney then currentEnteredRoom = true end
+
+            -- A resident is marked as visited only after its dialogue has
+            -- actually appeared and then closed. If no dialogue appears, put
+            -- that resident on a short retry cooldown and try another one.
+            if activeResident then
+                if IsDialogueVisible() then
+                    activeResidentDialogueSeen = true
+                elseif activeResidentDialogueSeen then
+                    visitedResidents[activeResident] = true
+                    residentRetryAfter[activeResident] = nil
+                    activeResident = nil
+                    activeResidentDialogueSeen = false
+                    activeResidentAttemptAt = 0
+                    SetRouteNotice("Dialogue terminé : recherche du prochain habitant.")
+                elseif activeResidentAttemptAt > 0 and now - activeResidentAttemptAt >= 8 then
+                    residentRetryAfter[activeResident] = now + 5
+                    activeResident = nil
+                    activeResidentDialogueSeen = false
+                    activeResidentAttemptAt = 0
+                    SetRouteNotice("Interaction non détectée : essai avec un autre habitant.")
+                end
+            end
 
             if IsObjectiveComplete() then
                 currentObjectiveCompleted = true
@@ -8371,6 +8451,11 @@ SpawnTracked(function()
                     activeRouteTween = nil
                     if now - lastRoomInteract >= 0.65 then
                         lastRoomInteract = now
+                        if activeResident ~= resident then
+                            activeResident = resident
+                            activeResidentDialogueSeen = false
+                            activeResidentAttemptAt = now
+                        end
                         TryModelInteraction(resident)
                     end
                     end
