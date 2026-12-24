@@ -1037,12 +1037,26 @@ local function HasElfMarker(instance)
 end
 
 local function IsElfCandyTarget(model)
-    local name = string.lower(tostring(model and model.Name or ""))
-    if name == "elf" or string.find(name, "[elf]", 1, true) then return true end
-    if HasElfMarker(model) then return true end
-    local humanoid = model and model:FindFirstChildOfClass("Humanoid")
-    if humanoid and HasElfMarker(humanoid) then return true end
-    return false
+    if not model then return false end
+    local name = string.lower(tostring(model.Name or ""))
+    local marked = name == "elf" or string.find(name, "[elf]", 1, true) ~= nil
+        or HasElfMarker(model)
+    if not marked then
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        marked = humanoid and HasElfMarker(humanoid) or false
+    end
+    if not marked then return false end
+
+    -- Candy drops are limited to NPCs close to the player's level.
+    local data = LocalPlayer:FindFirstChild("Data")
+    local levelObject = data and data:FindFirstChild("Level")
+    local playerLevel = tonumber(levelObject and levelObject.Value)
+    local npcLevel = tonumber(string.match(name, "%[lv%.%s*(%d+)%]"))
+        or tonumber(string.match(name, "%[level%s*(%d+)%]"))
+    if playerLevel and npcLevel and math.abs(playerLevel - npcLevel) > 100 then
+        return false
+    end
+    return true
 end
 
 local function IsChristmasCandyTarget(model, snowmanObjectiveActive)
