@@ -82,6 +82,7 @@ local Defaults = {
     FastAttackMode          = "Mode 2 (fails on some accounts)",
     FastAttackMobs          = true,
     FastAttackPlayers       = true,
+    AutoBonbon              = false,
     GunM1Mobs               = false,
     GunM1Players            = false,
     M1FireInterval          = 0.2,
@@ -639,529 +640,6 @@ local RJR = {
     ["Christmas"] = Window:Tab({ Title = "Christmas", Icon = "gift" }),
 }
 
--- Nidal Hub | Christmas Auto Candy single-toggle diagnostic V3
-do
-    local ChristmasTab = RJR["Christmas"]
-    local Watching = false
-    local Connections = {}
-    local Logs = {}
-    local Hooked = setmetatable({}, { __mode = "k" })
-    local LastValues = setmetatable({}, { __mode = "k" })
-    local LastPlayerPosition = nil
-    local LastPositionLog = 0
-
-    local ImportantRoots = {
-        "ChristmasChimneyRooms",
-        "ChristmasTalkRings",
-        "ChristmasHandoff",
-        "ChristmasGiftSacks",
-        "ChimneyPointer",
-        "ChristmasObjective",
-        "DialogueGui",
-    }
-
-    local function IsImportantPath(instance)
-        local ok, path = pcall(function() return instance:GetFullName() end)
-        if not ok then return false end
-        for _, name in ipairs(ImportantRoots) do
-            if string.find(path, name, 1, true) then return true end
-        end
-        return false
-    end
-
-    local function Log(message)
-        local line = os.date("%H:%M:%S") .. " | " .. tostring(message)
-        Logs[#Logs + 1] = line
-        if #Logs > 2200 then table.remove(Logs, 1) end
-        warn("[Nidal Auto Bonbon V3] " .. line)
-    end
-
-    local function AddConnection(connection)
-        if connection then Connections[#Connections + 1] = connection end
-    end
-
-    local function FullName(instance)
-        local ok, path = pcall(function() return instance:GetFullName() end)
-        return ok and path or tostring(instance)
-    end
-
-    local function PositionOf(instance)
-        if not instance then return nil end
-        if instance:IsA("BasePart") then
-            return instance.Position
-        elseif instance:IsA("Attachment") then
-            return instance.WorldPosition
-        elseif instance:IsA("Model") then
-            local ok, cf = pcall(function()
-                local boxCFrame = instance:GetBoundingBox()
-                return boxCFrame
-            end)
-            if ok and cf then return cf.Position end
-        end
-        return nil
-    end
-
-    local function DescribeWorld(instance)
-        local line = "WORLD | " .. instance.ClassName .. " | " .. FullName(instance)
-        local position = PositionOf(instance)
-        if position then
-            line = line .. string.format(
-                " | Pos=(%.2f, %.2f, %.2f)",
-                position.X, position.Y, position.Z
-            )
-        end
-        if instance:IsA("BasePart") then
-            line = line .. string.format(
-                " | Size=(%.2f, %.2f, %.2f) | CFrame=%s",
-                instance.Size.X, instance.Size.Y, instance.Size.Z,
-                tostring(instance.CFrame)
-            )
-        elseif instance:IsA("Model") then
-            local ok, cf, size = pcall(function()
-                local boxCFrame, boxSize = instance:GetBoundingBox()
-                return boxCFrame, boxSize
-            end)
-            if ok and cf and size then
-                line = line .. string.format(
-                    " | BoxSize=(%.2f, %.2f, %.2f) | BoxCFrame=%s",
-                    size.X, size.Y, size.Z, tostring(cf)
-                )
-            end
-        end
-        return line
-    end
-
-    local function LogPlayerPosition(reason)
-        local character = LocalPlayer.Character
-        local root = character and character:FindFirstChild("HumanoidRootPart")
-        if not root then return end
-        Log(string.format(
-            "PLAYER POS | %s | Pos=(%.2f, %.2f, %.2f) | CFrame=%s",
-            tostring(reason or "sample"),
-            root.Position.X, root.Position.Y, root.Position.Z,
-            tostring(root.CFrame)
-        ))
-        LastPlayerPosition = root.Position
-        LastPositionLog = os.clock()
-    end
-
-    local function PromptInfo(prompt)
-        local parent = prompt.Parent
-        local position = PositionOf(parent)
-        if parent and parent:IsA("Attachment") then
-            position = parent.WorldPosition
-        elseif parent and parent:IsA("BasePart") then
-            position = parent.Position
-        elseif parent then
-            local part = parent:FindFirstChildWhichIsA("BasePart", true)
-            position = part and part.Position or position
-        end
-        local character = LocalPlayer.Character
-        local root = character and character:FindFirstChild("HumanoidRootPart")
-        local distance = position and root and (position - root.Position).Magnitude
-        return string.format(
-            "PROMPT %s | Action=%q | Object=%q | Enabled=%s | Hold=%.2f | MaxDist=%.1f | LOS=%s | Pos=%s | Distance=%s",
-            FullName(prompt), tostring(prompt.ActionText), tostring(prompt.ObjectText),
-            tostring(prompt.Enabled), tonumber(prompt.HoldDuration) or 0,
-            tonumber(prompt.MaxActivationDistance) or 0,
-            tostring(prompt.RequiresLineOfSight),
-            position and string.format("(%.2f, %.2f, %.2f)", position.X, position.Y, position.Z) or "n/a",
-            distance and string.format("%.1f", distance) or "n/a"
-        )
-    end
-
-    local function HookPrompt(prompt)
-        if Hooked[prompt] then return end
-        Hooked[prompt] = true
-        Log("PROMPT FOUND | " .. PromptInfo(prompt))
-
-        for _, property in ipairs({
-            "Enabled", "ActionText", "ObjectText", "MaxActivationDistance",
-            "HoldDuration", "RequiresLineOfSight"
-        }) do
-            local ok, signal = pcall(function()
-                return prompt:GetPropertyChangedSignal(property)
-            end)
-            if ok and signal then
-                local connected, connection = pcall(function()
-                    return signal:Connect(function()
-                        if Watching then
-                            Log("PROMPT PROPERTY | " .. property .. " CHANGED | " .. PromptInfo(prompt))
-                        end
-                    end)
-                end)
-                if connected then AddConnection(connection) end
-            end
-        end
-
-        local ok, connection = pcall(function()
-            return prompt.Triggered:Connect(function(player)
-                Log("PROMPT TRIGGERED | By=" ..
-                    tostring(player and player.Name or "unknown") .. " | " .. PromptInfo(prompt))
-            end)
-        end)
-        if ok then AddConnection(connection) end
-    end
-
-    local function DumpGui(root, label, maxItems)
-        if not root then return end
-        local count = 0
-        Log("GUI DUMP BEGIN | " .. tostring(label) .. " | " .. FullName(root))
-        for _, item in ipairs(root:GetDescendants()) do
-            if item:IsA("TextLabel") or item:IsA("TextButton") or item:IsA("TextBox") then
-                local value = tostring(item.Text or "")
-                if value ~= "" or item:IsA("TextButton") then
-                    count = count + 1
-                    if count <= (maxItems or 100) then
-                        local visible = "n/a"
-                        pcall(function() visible = tostring(item.Visible) end)
-                        Log(string.format(
-                            "GUI ITEM | %s | Class=%s | Visible=%s | Active=%s | Text=%q",
-                            FullName(item), item.ClassName, visible,
-                            tostring(item.Active), value
-                        ))
-                    end
-                end
-            end
-        end
-        Log("GUI DUMP END | " .. tostring(label) .. " | Count=" .. tostring(count))
-    end
-
-    local function DumpImportantWorld(root, label, maxItems)
-        if not root then return end
-        Log("WORLD DUMP BEGIN | " .. tostring(label) .. " | " .. FullName(root))
-        local count = 0
-        if root:IsA("BasePart") or root:IsA("Model") then
-            count = count + 1
-            Log(DescribeWorld(root))
-        end
-        for _, item in ipairs(root:GetDescendants()) do
-            if item:IsA("BasePart") or item:IsA("Attachment") or item:IsA("ProximityPrompt") then
-                count = count + 1
-                if count <= (maxItems or 100) then
-                    if item:IsA("ProximityPrompt") then
-                        Log("WORLD " .. PromptInfo(item))
-                    else
-                        Log(DescribeWorld(item))
-                    end
-                end
-            end
-        end
-        Log("WORLD DUMP END | " .. tostring(label) .. " | Count=" .. tostring(count))
-    end
-
-    local function DumpPlayerValues(label)
-        Log("VALUES BEGIN | " .. tostring(label))
-        local total = 0
-        for _, rootName in ipairs({ "Data", "leaderstats" }) do
-            local root = LocalPlayer:FindFirstChild(rootName)
-            if root then
-                for _, object in ipairs(root:GetDescendants()) do
-                    if object:IsA("ValueBase") then
-                        total = total + 1
-                        local value = tostring(object.Value)
-                        LastValues[object] = value
-                        if total <= 160 then
-                            Log("PLAYER VALUE | " .. FullName(object) ..
-                                " | Class=" .. object.ClassName .. " | Value=" .. value)
-                        end
-                    end
-                end
-            end
-        end
-        Log("VALUES END | " .. tostring(label) .. " | Count=" .. tostring(total))
-    end
-
-    local function HookValue(object)
-        if not object:IsA("ValueBase") or Hooked[object] then return end
-        Hooked[object] = true
-        LastValues[object] = tostring(object.Value)
-        local ok, connection = pcall(function()
-            return object.Changed:Connect(function()
-                if not Watching then return end
-                local current = tostring(object.Value)
-                local previous = LastValues[object]
-                LastValues[object] = current
-                Log("PLAYER VALUE CHANGED | " .. FullName(object) ..
-                    " | " .. tostring(previous) .. " -> " .. current)
-            end)
-        end)
-        if ok then AddConnection(connection) end
-    end
-
-    local function HookGui(item)
-        if not (item:IsA("TextLabel") or item:IsA("TextButton") or item:IsA("TextBox")) then return end
-        if Hooked[item] then return end
-        Hooked[item] = true
-        local function Emit(reason)
-            if not Watching or not item.Parent then return end
-            if IsImportantPath(item) then
-                local value = tostring(item.Text or "")
-                if value ~= "" or item:IsA("TextButton") then
-                    Log(string.format(
-                        "GUI %s | %s | Visible=%s | Active=%s | Text=%q",
-                        tostring(reason), FullName(item),
-                        tostring(item.Visible), tostring(item.Active), value
-                    ))
-                end
-            end
-        end
-        pcall(function() Emit("INITIAL") end)
-        for _, property in ipairs({ "Text", "Visible", "Active" }) do
-            local ok, signal = pcall(function()
-                return item:GetPropertyChangedSignal(property)
-            end)
-            if ok and signal then
-                local connected, connection = pcall(function()
-                    return signal:Connect(function() Emit(property .. " CHANGED") end)
-                end)
-                if connected then AddConnection(connection) end
-            end
-        end
-        if item:IsA("TextButton") then
-            local connected, connection = pcall(function()
-                return item.Activated:Connect(function()
-                    if Watching then
-                        Log("GUI BUTTON ACTIVATED | " .. FullName(item) ..
-                            " | Text=" .. tostring(item.Text))
-                    end
-                end)
-            end)
-            if connected then AddConnection(connection) end
-        end
-    end
-
-    local function DumpPlayerState(label)
-        Log("========== PLAYER STATE | " .. tostring(label) .. " ==========")
-        LogPlayerPosition(label)
-        DumpPlayerValues(label)
-        local character = LocalPlayer.Character
-        local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
-        local function LogContainer(container)
-            if not container then return end
-            for _, object in ipairs(container:GetChildren()) do
-                if object:IsA("Tool") or object:IsA("Accessory") then
-                    Log("CARRY ITEM | " .. object.ClassName .. " | " ..
-                        object.Name .. " | Parent=" .. FullName(container))
-                end
-            end
-        end
-        LogContainer(character)
-        LogContainer(backpack)
-        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if playerGui then
-            local dialogue = playerGui:FindFirstChild("DialogueGui")
-            local objective = playerGui:FindFirstChild("ChristmasObjective")
-            if dialogue then DumpGui(dialogue, "DialogueGui / " .. tostring(label), 100) end
-            if objective then DumpGui(objective, "ChristmasObjective / " .. tostring(label), 60) end
-            local hud = playerGui:FindFirstChild("HUDRoot")
-            if hud then DumpGui(hud, "HUDRoot / " .. tostring(label), 120) end
-        end
-        Log("========== END PLAYER STATE ==========")
-    end
-
-    local function HookWorldItem(item)
-        if not Watching then return end
-        if item:IsA("ProximityPrompt") then
-            HookPrompt(item)
-            return
-        end
-
-        if item.Name == "ChimneyPointer" or item.Name == "GiftSack" or
-            item.Name == "Sack" or item.Name == "GiftAnchor" or
-            item.Name == "ChristmasTalkRings" or item.Name == "ChristmasRoomShelter" or
-            item.Name == "ChristmasHandoff" or item.Name == "ChristmasGiftSacks" or
-            item.Name == "ChimneyRoom" or item.Name == "ChristmasObjective" then
-            Log("IMPORTANT WORLD OBJECT | " .. DescribeWorld(item))
-            if item.Name == "ChimneyPointer" then
-                local ok, signal = pcall(function() return item:GetPropertyChangedSignal("CFrame") end)
-                if ok and signal then
-                    local connected, connection = pcall(function()
-                        return signal:Connect(function()
-                            if Watching then Log("CHIMNEY POINTER MOVED | " .. DescribeWorld(item)) end
-                        end)
-                    end)
-                    if connected then AddConnection(connection) end
-                end
-            end
-        elseif IsImportantPath(item) and
-            (item:IsA("BasePart") or item:IsA("Attachment")) then
-            Log("IMPORTANT DESCENDANT | " .. DescribeWorld(item))
-        end
-
-        if item:IsA("ValueBase") and
-            (item:IsDescendantOf(LocalPlayer:FindFirstChild("Data") or LocalPlayer) or
-             item:IsDescendantOf(LocalPlayer:FindFirstChild("leaderstats") or LocalPlayer)) then
-            HookValue(item)
-        end
-    end
-
-    local function Start()
-        if Watching then return end
-        Watching = true
-        table.clear(Logs)
-        Log("========== AUTO BONBON DIAGNOSTIC V3 START ==========")
-        Log("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
-        DumpPlayerState("START")
-
-        for _, item in ipairs(Workspace:GetDescendants()) do
-            if item:IsA("ProximityPrompt") then
-                HookPrompt(item)
-            elseif item.Name == "ChimneyPointer" or item.Name == "ChristmasTalkRings" or
-                item.Name == "ChristmasChimneyRooms" or item.Name == "ChristmasHandoff" or
-                item.Name == "ChristmasGiftSacks" then
-                Log("EXISTING IMPORTANT ROOT | " .. DescribeWorld(item))
-                if item.Name == "ChristmasTalkRings" or item.Name == "ChristmasChimneyRooms" then
-                    DumpImportantWorld(item, item.Name .. " INITIAL", 180)
-                end
-            end
-        end
-
-        local playerData = LocalPlayer:FindFirstChild("Data")
-        local stats = LocalPlayer:FindFirstChild("leaderstats")
-        local function WatchValueRoot(root)
-            if not root then return end
-            for _, item in ipairs(root:GetDescendants()) do HookValue(item) end
-            AddConnection(root.DescendantAdded:Connect(function(item)
-                if Watching then task.defer(function() if Watching then HookValue(item) end end) end
-            end))
-        end
-        WatchValueRoot(playerData)
-        WatchValueRoot(stats)
-
-        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if playerGui then
-            for _, item in ipairs(playerGui:GetDescendants()) do HookGui(item) end
-            AddConnection(playerGui.DescendantAdded:Connect(function(item)
-                if Watching then
-                    task.defer(function()
-                        if not Watching then return end
-                        HookGui(item)
-                        if item.Name == "DialogueGui" then DumpGui(item, "NEW DialogueGui", 100) end
-                        if item.Name == "ChristmasObjective" then DumpGui(item, "NEW ChristmasObjective", 60) end
-                    end)
-                end
-            end))
-        end
-
-        AddConnection(Workspace.DescendantAdded:Connect(function(item)
-            if not Watching then return end
-            task.defer(function()
-                if not Watching then return end
-                HookWorldItem(item)
-                if item.Name == "ChristmasTalkRings" or item.Name == "ChimneyRoom" then
-                    DumpImportantWorld(item, item.Name .. " CREATED", 180)
-                end
-                if item:IsA("ProximityPrompt") and IsImportantPath(item) then
-                    Log("IMPORTANT PROMPT CREATED | " .. PromptInfo(item))
-                end
-            end)
-        end))
-
-        local service = game:GetService("ProximityPromptService")
-        for _, eventName in ipairs({ "PromptShown", "PromptHidden" }) do
-            local ok, signal = pcall(function() return service[eventName] end)
-            if ok and signal then
-                local connected, connection = pcall(function()
-                    return signal:Connect(function(prompt, inputType)
-                        if Watching then
-                            HookPrompt(prompt)
-                            Log(eventName .. " | Input=" .. tostring(inputType) ..
-                                " | " .. PromptInfo(prompt))
-                        end
-                    end)
-                end)
-                if connected then AddConnection(connection) end
-            end
-        end
-
-        AddConnection(UIS.InputBegan:Connect(function(input, processed)
-            if not Watching or processed then return end
-            if input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.F or
-                input.KeyCode == Enum.KeyCode.Return or input.KeyCode == Enum.KeyCode.Space then
-                Log("PLAYER INPUT | Key=" .. input.KeyCode.Name)
-                DumpPlayerState("INPUT " .. input.KeyCode.Name)
-            end
-        end))
-
-        AddConnection(LocalPlayer.CharacterAdded:Connect(function()
-            if Watching then
-                task.delay(0.5, function()
-                    if Watching then DumpPlayerState("CHARACTER RESPAWNED") end
-                end)
-            end
-        end))
-
-        -- Track only meaningful movement/teleports, not every frame.
-        AddConnection(RunService.Heartbeat:Connect(function()
-            if not Watching then return end
-            local character = LocalPlayer.Character
-            local root = character and character:FindFirstChild("HumanoidRootPart")
-            if not root then return end
-            local now = os.clock()
-            if not LastPlayerPosition then
-                LastPlayerPosition = root.Position
-                LastPositionLog = now
-            else
-                local moved = (root.Position - LastPlayerPosition).Magnitude
-                if moved >= 75 or now - LastPositionLog >= 5 then
-                    Log(string.format(
-                        "PLAYER POSITION TRACK | Moved=%.1f | Pos=(%.2f, %.2f, %.2f)",
-                        moved, root.Position.X, root.Position.Y, root.Position.Z
-                    ))
-                    LastPlayerPosition = root.Position
-                    LastPositionLog = now
-                end
-            end
-        end))
-
-        Log("WATCHER READY | Fais une seule livraison manuelle complete, y compris la remontee par la cheminee.")
-        WindUI:Notify({
-            Title = "Nidal Hub | Auto Bonbon",
-            Content = "Analyse finale active. Effectue une livraison, remonte par la cheminée, puis désactive.",
-            Duration = 7
-        })
-    end
-
-    local function Stop()
-        if not Watching then return end
-        DumpPlayerState("STOP")
-        Watching = false
-        for _, connection in ipairs(Connections) do
-            pcall(function() connection:Disconnect() end)
-        end
-        table.clear(Connections)
-        Hooked = setmetatable({}, { __mode = "k" })
-
-        local report = "NIDAL HUB - AUTO BONBON DIAGNOSTIC V3\n" ..
-            table.concat(Logs, "\n")
-        local copy = setclipboard or toclipboard or set_clipboard
-        local copied = false
-        if type(copy) == "function" then copied = pcall(copy, report) end
-        WindUI:Notify({
-            Title = "Nidal Hub | Auto Bonbon",
-            Content = copied and "Analyse arrêtée : rapport copié. Colle-le ici." or
-                "Analyse arrêtée. Ouvre F9 et copie les lignes [Nidal Auto Bonbon V3].",
-            Duration = 7
-        })
-        Log("WATCHER OFF")
-    end
-
-    ChristmasTab:Toggle({
-        Title = "Auto Bonbon (analyse finale)",
-        Desc = "Un seul bouton de capture. Active-le avant une livraison, fais-la manuellement puis désactive-le pour copier le rapport.",
-        Value = false,
-        Callback = function(value)
-            if value then
-                Start()
-            else
-                Stop()
-            end
-        end
-    })
-end
-
-
 local function ConfigGet(key)
     return _G[key]
 end
@@ -1325,6 +803,140 @@ local RegisterHit = Net:WaitForChild("RE/RegisterHit")
 local RemoteSeed = Net:FindFirstChild("seed")
 local State = { FoundRemote = nil, FoundRemoteId = nil, LastAttack = 0 }
 
+-- Christmas event: one simple Auto Bonbon switch.
+RJR["Christmas"]:Toggle({
+    Title = "Auto Bonbon",
+    Desc = "Attaque les ennemis [Elf] et les ennemis de la mission des 3 bonshommes de neige. Avance aussi les dialogues de livraison.",
+    Value = ConfigGet("AutoBonbon"),
+    Callback = Bind("AutoBonbon")
+})
+
+local function GetChristmasObjectiveText()
+    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local objective = playerGui and playerGui:FindFirstChild("ChristmasObjective")
+    local frame = objective and objective:FindFirstChild("Frame")
+    local holder = frame and frame:FindFirstChild("Objective")
+    if not holder then return "" end
+    local face = holder:FindFirstChild("Face")
+    local under = holder:FindFirstChild("Under")
+    return string.lower(
+        tostring(face and face.Text or "") .. " " ..
+        tostring(under and under.Text or "")
+    )
+end
+
+local function HasActiveSnowmanDeliveryObjective()
+    local text = GetChristmasObjectiveText()
+    return string.find(text, "defeat the snowmen", 1, true) ~= nil
+        or string.find(text, "vaincs les bonshommes de neige", 1, true) ~= nil
+end
+
+local function GetWorldPosition(instance)
+    if not instance then return nil end
+    if instance:IsA("BasePart") then return instance.Position end
+    if instance:IsA("Attachment") then return instance.WorldPosition end
+    if instance:IsA("Model") then
+        local ok, boxCFrame = pcall(function()
+            local cf = instance:GetBoundingBox()
+            return cf
+        end)
+        if ok and boxCFrame then return boxCFrame.Position end
+    end
+    return nil
+end
+
+local function IsNearChristmasHandoff()
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    local handoff = Workspace:FindFirstChild("ChristmasHandoff")
+    local sack = handoff and handoff:FindFirstChild("GiftSack")
+    local position = GetWorldPosition(sack)
+    return position ~= nil and (position - root.Position).Magnitude <= 120
+end
+
+local function TryActivateChristmasButton(button)
+    if not button or not button:IsA("GuiButton") then return false end
+    if not button.Visible or not button.Active then return false end
+
+    if type(firesignal) == "function" then
+        local ok = pcall(function() firesignal(button.Activated) end)
+        if ok then return true end
+    end
+
+    local ok, input = pcall(function()
+        return game:GetService("VirtualInputManager")
+    end)
+    if not ok or not input then return false end
+    local x = button.AbsolutePosition.X + button.AbsoluteSize.X / 2
+    local y = button.AbsolutePosition.Y + button.AbsoluteSize.Y / 2
+    local clicked = pcall(function()
+        input:SendMouseButtonEvent(x, y, 0, true, game, 0)
+        task.wait(0.05)
+        input:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+    return clicked
+end
+
+-- Dialogue automation is limited to the active delivery room.
+-- V3 showed Workspace.ChristmasHandoff.GiftSack beside the player there.
+SpawnTracked(function()
+    local lastClickAt = 0
+    local lastOptionTitle = nil
+    while RuntimeAlive() do
+        if not _G.AutoBonbon then
+            lastOptionTitle = nil
+            task.wait(0.35)
+            continue
+        end
+
+        local deliveryActive = IsNearChristmasHandoff()
+            or HasActiveSnowmanDeliveryObjective()
+        if not deliveryActive then
+            lastOptionTitle = nil
+            task.wait(0.3)
+            continue
+        end
+
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local dialogue = playerGui and playerGui:FindFirstChild("DialogueGui")
+        local window = dialogue and dialogue:FindFirstChild("DialogueWindow")
+        if not window or not window.Visible then
+            lastOptionTitle = nil
+            task.wait(0.2)
+            continue
+        end
+
+        local titleObject = window:FindFirstChild("Title")
+        local title = tostring(titleObject and titleObject.Text or "")
+        local pageButton = window:FindFirstChild("PageButton")
+        local optionsList = window:FindFirstChild("OptionsList")
+        local scroller = optionsList and optionsList:FindFirstChild("Scroller")
+        local option1 = scroller and scroller:FindFirstChild("Option1")
+        local optionButton = option1 and option1:FindFirstChild("Button")
+
+        if os.clock() - lastClickAt >= 0.9 then
+            local clicked = false
+            if pageButton and pageButton.Visible and pageButton.Active then
+                clicked = TryActivateChristmasButton(pageButton)
+            elseif optionButton and optionButton.Visible and optionButton.Active
+                and lastOptionTitle ~= title then
+                clicked = TryActivateChristmasButton(optionButton)
+                if clicked then lastOptionTitle = title end
+            end
+            if clicked then
+                lastClickAt = os.clock()
+                task.wait(0.85)
+            else
+                task.wait(0.15)
+            end
+        else
+            task.wait(0.15)
+        end
+    end
+end)
+
+
 local function GetActiveRaidIsland()
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
@@ -1395,6 +1007,49 @@ local function IsHauntedCastleEnemy(modelOrName)
         or lower:find("possessed mummy", 1, true) ~= nil
 end
 
+local function HasElfMarker(instance)
+    if not instance then return false end
+    local ok, attributes = pcall(function() return instance:GetAttributes() end)
+    if ok and type(attributes) == "table" then
+        for key, value in pairs(attributes) do
+            local keyText = string.lower(tostring(key))
+            local valueText = type(value) == "string" and string.lower(value) or ""
+            if keyText == "elf" or (string.find(keyText, "elf", 1, true) and
+                (value == true or value == 1 or valueText == "true")) then
+                return true
+            end
+            if valueText == "elf" or valueText == "christmaself" then
+                return true
+            end
+        end
+    end
+
+    local tagsOk, tags = pcall(function()
+        return game:GetService("CollectionService"):GetTags(instance)
+    end)
+    if tagsOk and type(tags) == "table" then
+        for _, tag in ipairs(tags) do
+            if string.lower(tostring(tag)) == "elf" then return true end
+        end
+    end
+    return false
+end
+
+local function IsElfCandyTarget(model)
+    local name = string.lower(tostring(model and model.Name or ""))
+    if name == "elf" or string.find(name, "[elf]", 1, true) then return true end
+    if HasElfMarker(model) then return true end
+    local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+    if humanoid and HasElfMarker(humanoid) then return true end
+    return false
+end
+
+local function IsChristmasCandyTarget(model, snowmanObjectiveActive)
+    -- The V3 log showed the objective itself is the authoritative indicator
+    -- for the three in-room snowmen. Only nearby live enemy models are collected.
+    return IsElfCandyTarget(model) or snowmanObjectiveActive
+end
+
 local function GetTargets()
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1403,7 +1058,7 @@ local function GetTargets()
     local targets = {}
     local myPos = root.Position
     local seenTargets = {}
-    local function collect(container, include, boneOnly, seaEventOnly)
+    local function collect(container, include, boneOnly, seaEventOnly, christmasOnly)
         if not container or not include then return end
         -- Blox Fruits keeps active enemy models as direct children of these
         -- containers. Avoid recursive scans of every body part/accessory.
@@ -1411,10 +1066,13 @@ local function GetTargets()
             if not model:IsA("Model") or seenTargets[model] or model == char then
                 continue
             end
-            seenTargets[model] = true
             if boneOnly and not IsHauntedCastleEnemy(model) then continue end
             if seaEventOnly and not (Runtime.IsSeaEventFightSelected
                 and Runtime.IsSeaEventFightSelected(model)) then continue end
+            if christmasOnly and not IsChristmasCandyTarget(model, snowmanObjectiveActive) then
+                continue
+            end
+            seenTargets[model] = true
             local tRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
             local tHum = model:FindFirstChildOfClass("Humanoid")
             if tRoot and tHum and tHum.Health > 0 then
@@ -1431,12 +1089,17 @@ local function GetTargets()
 
     local seaEventOnly = _G.SeaEventAutoFight == true
     local boneOnly = _G.AutoBone == true and not (_G.FastAttackMobs == true or RaidAttackEnabled())
+    local snowmanObjectiveActive = _G.AutoBonbon == true and HasActiveSnowmanDeliveryObjective()
     local enemiesFolder = Workspace:FindFirstChild("Enemies")
     local otherMobsWanted = not seaEventOnly and (_G.FastAttackMobs or RaidAttackEnabled() or _G.AutoBone)
     collect(enemiesFolder, otherMobsWanted, boneOnly)
     local worldOrigin = Workspace:FindFirstChild("_WorldOrigin")
     local worldEnemies = worldOrigin and worldOrigin:FindFirstChild("Enemies")
     collect(worldEnemies, otherMobsWanted, boneOnly)
+    if _G.AutoBonbon == true then
+        collect(enemiesFolder, true, false, false, true)
+        collect(worldEnemies, true, false, false, true)
+    end
     if RaidAttackEnabled() then
         collect(Workspace:FindFirstChild("RaidEnemies"), true, false)
         collect(worldOrigin and worldOrigin:FindFirstChild("RaidEnemies"), true, false)
@@ -1476,7 +1139,7 @@ local function PerformAttack(useEncryptedChannel)
 end
 SpawnTracked(function()
     while RuntimeAlive() do
-        if not (_G.FastAttackMobs or _G.FastAttackPlayers or RaidAttackEnabled() or _G.AutoBone or _G.SeaEventAutoFight) then
+        if not (_G.FastAttackMobs or _G.FastAttackPlayers or RaidAttackEnabled() or _G.AutoBone or _G.SeaEventAutoFight or _G.AutoBonbon) then
             task.wait(0.3)
             continue
         end
