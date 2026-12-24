@@ -825,10 +825,139 @@ local function GetChristmasObjectiveText()
     )
 end
 
-local function HasActiveSnowmanDeliveryObjective()
-    local text = GetChristmasObjectiveText()
-    return string.find(text, "defeat the snowmen", 1, true) ~= nil
-        or string.find(text, "vaincs les bonshommes de neige", 1, true) ~= nil
+local function NormalizeChristmasObjectiveText(value)
+    local text = string.lower(tostring(value or ""))
+    local replacements = {
+        { "é", "e" }, { "è", "e" }, { "ê", "e" }, { "ë", "e" },
+        { "à", "a" }, { "â", "a" }, { "ä", "a" },
+        { "î", "i" }, { "ï", "i" }, { "ô", "o" }, { "ö", "o" },
+        { "ù", "u" }, { "û", "u" }, { "ü", "u" }, { "ç", "c" },
+        { "’", "'" }
+    }
+    for _, pair in ipairs(replacements) do
+        text = string.gsub(text, pair[1], pair[2])
+    end
+    return text
+end
+
+local function HasActiveChristmasCombatObjective()
+    local text = NormalizeChristmasObjectiveText(GetChristmasObjectiveText())
+    if text == "" then return false end
+
+    if string.find(text, "all done here", 1, true)
+        or string.find(text, "head back up the chimney", 1, true)
+        or string.find(text, "tout est termin", 1, true)
+        or string.find(text, "remonte par la cheminee", 1, true) then
+        return false
+    end
+
+    local combatVerbs = {
+        "defeat ", "kill ", "eliminate ", "destroy ", "slay ",
+        "vaincs ", "vaincre ", "tue ", "tuez ", "eliminer ",
+        "elimine ", "eliminez ", "detruis ", "detruisez "
+    }
+    for _, verb in ipairs(combatVerbs) do
+        if string.find(text, verb, 1, true) then return true end
+    end
+    return false
+end
+
+local cachedChristmasObjectiveText = nil
+local cachedChristmasObjectiveWords = {}
+
+local function GetChristmasObjectiveTargetWords()
+    local text = NormalizeChristmasObjectiveText(GetChristmasObjectiveText())
+    if text == cachedChristmasObjectiveText then
+        return cachedChristmasObjectiveWords
+    end
+
+    cachedChristmasObjectiveText = text
+    cachedChristmasObjectiveWords = {}
+
+    local combatVerbs = {
+        "defeat ", "kill ", "eliminate ", "destroy ", "slay ",
+        "vaincs ", "vaincre ", "tue ", "tuez ", "eliminer ",
+        "elimine ", "eliminez ", "detruis ", "detruisez "
+    }
+
+    local targetPhrase = nil
+    for _, verb in ipairs(combatVerbs) do
+        local startAt = string.find(text, verb, 1, true)
+        if startAt then
+            local afterVerb = string.sub(text, startAt + #verb)
+            local stopAt = string.find(afterVerb, ":", 1, true)
+                or string.find(afterVerb, "!", 1, true)
+                or string.find(afterVerb, ".", 1, true)
+            targetPhrase = stopAt and string.sub(afterVerb, 1, stopAt - 1) or afterVerb
+            break
+        end
+    end
+
+    if not targetPhrase then return cachedChristmasObjectiveWords end
+
+    targetPhrase = string.gsub(targetPhrase, "^%s+", "")
+    local articles = {
+        "the ", "a ", "an ", "les ", "des ", "du ", "de la ",
+        "de l ", "le ", "la ", "un ", "une ", "l "
+    }
+    local changed = true
+    while changed do
+        changed = false
+        for _, article in ipairs(articles) do
+            if string.sub(targetPhrase, 1, #article) == article then
+                targetPhrase = string.sub(targetPhrase, #article + 1)
+                changed = true
+                break
+            end
+        end
+    end
+
+    local ignored = {
+        enemy = true, enemies = true, ennemi = true, ennemis = true,
+        monster = true, monsters = true, monstres = true,
+        target = true, targets = true, all = true, them = true
+    }
+    local seen = {}
+    local function addWord(word)
+        if #word >= 3 and not ignored[word] and not seen[word] then
+            seen[word] = true
+            table.insert(cachedChristmasObjectiveWords, word)
+        end
+    end
+
+    for word in string.gmatch(targetPhrase, "[%a]+") do
+        addWord(word)
+        if word == "snowmen" then
+            addWord("snowman")
+        elseif word == "elves" then
+            addWord("elf")
+        elseif string.sub(word, -1) == "s" and #word > 4 then
+            addWord(string.sub(word, 1, -2))
+        end
+    end
+
+    if string.find(targetPhrase, "bonshommes de neige", 1, true)
+        or string.find(targetPhrase, "bonhommes de neige", 1, true) then
+        addWord("snowman")
+        addWord("snowmen")
+    end
+
+    return cachedChristmasObjectiveWords
+end
+
+local function IsChristmasObjectiveEnemy(model)
+    if not model or not model:IsA("Model") then return false end
+    local words = GetChristmasObjectiveTargetWords()
+    if #words == 0 then return false end
+
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    local displayName = humanoid and tostring(humanoid.DisplayName or "") or ""
+    local modelName = NormalizeChristmasObjectiveText(tostring(model.Name or "") .. " " .. displayName)
+
+    for _, word in ipairs(words) do
+        if string.find(modelName, word, 1, true) then return true end
+    end
+    return false
 end
 
 local function GetWorldPosition(instance)
@@ -874,7 +1003,7 @@ local function IsInChristmasDeliveryRoomContext()
 
     local handoff = Workspace:FindFirstChild("ChristmasHandoff")
     local giftSack = handoff and handoff:FindFirstChild("GiftSack")
-    return giftSack ~= nil or HasActiveSnowmanDeliveryObjective()
+    return giftSack ~= nil or HasActiveChristmasCombatObjective()
 end
 
 local function TryActivateChristmasButton(button)
@@ -956,7 +1085,7 @@ SpawnTracked(function()
         end
 
         local deliveryActive = IsNearChristmasHandoff()
-            or HasActiveSnowmanDeliveryObjective()
+            or HasActiveChristmasCombatObjective()
             or IsSantaDialogueOpen()
             or IsInChristmasDeliveryRoomContext()
         if not deliveryActive then
@@ -1125,23 +1254,21 @@ local function IsElfCandyTarget(model)
     return true
 end
 
-local function IsSnowmanCandyTarget(model)
-    if not model then return false end
-    local name = string.lower(tostring(model.Name or ""))
-    return string.find(name, "snowman", 1, true) ~= nil
-        or string.find(name, "snow man", 1, true) ~= nil
-        or string.find(name, "snow", 1, true) ~= nil
-end
-
-local function IsChristmasCandyTarget(model, snowmanObjectiveActive)
+local function IsChristmasCandyTarget(model, deliveryCombatObjective)
     if not model then return false end
     if IsElfCandyTarget(model) then return true end
 
-    local name = string.lower(tostring(model.Name or ""))
+    local name = NormalizeChristmasObjectiveText(tostring(model.Name or ""))
     if string.find(name, "krampus", 1, true) then return true end
 
-    -- Only attack snow-named NPCs for the house's snowman objective.
-    return snowmanObjectiveActive == true and IsSnowmanCandyTarget(model)
+    if deliveryCombatObjective == true then
+        local targetWords = GetChristmasObjectiveTargetWords()
+        -- Enemy-folder models are hostile already; if the objective has no
+        -- specific noun, accept those live enemy models instead of guessing.
+        if #targetWords == 0 then return true end
+        return IsChristmasObjectiveEnemy(model)
+    end
+    return false
 end
 
 local function GetTargets()
@@ -1154,7 +1281,7 @@ local function GetTargets()
     local seenTargets = {}
     local seaEventOnly = _G.SeaEventAutoFight == true
     local autoBonbonOnly = _G.AutoBonbon == true
-    local snowmanObjectiveActive = autoBonbonOnly and HasActiveSnowmanDeliveryObjective()
+    local deliveryCombatObjective = autoBonbonOnly and HasActiveChristmasCombatObjective()
 
     local function collect(container, include, boneOnly, seaEventOnly, christmasOnly)
         if not container or not include then return end
@@ -1167,7 +1294,7 @@ local function GetTargets()
             if boneOnly and not IsHauntedCastleEnemy(model) then continue end
             if seaEventOnly and not (Runtime.IsSeaEventFightSelected
                 and Runtime.IsSeaEventFightSelected(model)) then continue end
-            if christmasOnly and not IsChristmasCandyTarget(model, snowmanObjectiveActive) then
+            if christmasOnly and not IsChristmasCandyTarget(model, deliveryCombatObjective) then
                 continue
             end
             seenTargets[model] = true
@@ -1197,13 +1324,13 @@ local function GetTargets()
         collect(enemiesFolder, true, false, false, true)
         collect(worldEnemies, true, false, false, true)
 
-        if snowmanObjectiveActive then
+        if deliveryCombatObjective then
             local map = Workspace:FindFirstChild("Map")
             local rooms = map and map:FindFirstChild("ChristmasChimneyRooms")
             if rooms then
                 for _, model in ipairs(rooms:GetDescendants()) do
                     if model:IsA("Model") and not seenTargets[model]
-                        and IsSnowmanCandyTarget(model) then
+                        and IsChristmasObjectiveEnemy(model) then
                         seenTargets[model] = true
                         local targetRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
                         local humanoid = model:FindFirstChildOfClass("Humanoid")
@@ -7495,7 +7622,7 @@ local function FindNearestBonbonTarget()
     local myRoot = character and character:FindFirstChild("HumanoidRootPart")
     if not myRoot then return nil, nil, math.huge end
 
-    local snowmanObjectiveActive = HasActiveSnowmanDeliveryObjective()
+    local deliveryCombatObjective = HasActiveChristmasCombatObjective()
     local containers = {}
     local enemiesFolder = Workspace:FindFirstChild("Enemies")
     if enemiesFolder then table.insert(containers, enemiesFolder) end
@@ -7509,9 +7636,9 @@ local function FindNearestBonbonTarget()
         if not model or not model:IsA("Model") or model == character or seen[model] then return end
         local validTarget
         if requireSnowmanName then
-            validTarget = snowmanObjectiveActive and IsSnowmanCandyTarget(model)
+            validTarget = deliveryCombatObjective and IsChristmasObjectiveEnemy(model)
         else
-            validTarget = IsChristmasCandyTarget(model, snowmanObjectiveActive)
+            validTarget = IsChristmasCandyTarget(model, deliveryCombatObjective)
         end
         if not validTarget then return end
 
@@ -7532,7 +7659,7 @@ local function FindNearestBonbonTarget()
         end
     end
 
-    if snowmanObjectiveActive then
+    if deliveryCombatObjective then
         local map = Workspace:FindFirstChild("Map")
         local rooms = map and map:FindFirstChild("ChristmasChimneyRooms")
         if rooms then
@@ -7557,7 +7684,7 @@ SpawnTracked(function()
             continue
         end
 
-        if BonbonRouteBusy and not (_G.AutoBonbon == true and HasActiveSnowmanDeliveryObjective()) then
+        if BonbonRouteBusy and not (_G.AutoBonbon == true and HasActiveChristmasCombatObjective()) then
             task.wait(0.35)
             continue
         end
@@ -7570,7 +7697,7 @@ SpawnTracked(function()
         end
 
         local _, targetRoot, distance = FindNearestBonbonTarget()
-        local approachLimit = HasActiveSnowmanDeliveryObjective() and 2500 or 1200
+        local approachLimit = HasActiveChristmasCombatObjective() and 2500 or 1200
         if targetRoot and distance > M1_RANGE and distance <= approachLimit then
             if not activeTween or activeTween.PlaybackState ~= Enum.PlaybackState.Playing then
                 local destination = targetRoot.CFrame * CFrame.new(0, 0, 8)
@@ -7950,7 +8077,7 @@ SpawnTracked(function()
                         TapInteract()
                     end
                 end
-            elseif not IsDialogueVisible() and not HasActiveSnowmanDeliveryObjective() then
+            elseif not IsDialogueVisible() and not HasActiveChristmasCombatObjective() then
                 local ring, ringDistance = FindNearbyTalkRing()
                 if ring and ringDistance > 7 then
                     local position = GetWorldPosition(ring)
